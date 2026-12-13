@@ -1,0 +1,22 @@
+---
+description: Keep learning.md in sync whenever project code is added or changed
+alwaysApply: truef
+---
+
+# Learning log
+
+When you add or change project code, update `learning.md` in the same turn before you finish.
+
+- Add a section for each new source file. Explain what it is for, then each function, method, and class.
+- When an existing function or method changes, update that entry so it matches the code.
+- Write for someone learning the project: what it does and why, in plain language.
+- Leave secrets out. Do not copy values from `.env` or `credentials.json`.
+- Skip `learning.md` itself, this rule, caches, and virtualenv files.
+
+```markdown
+## `app/example.py`
+
+One sentence on why this file exists.
+
+`do_thing(name)` does X and returns Y.
+```

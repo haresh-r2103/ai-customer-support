@@ -1,0 +1,476 @@
+# Learning log
+
+A running explanation of this project. New files and methods are added here in the same change that creates them.
+
+The app is an AI customer-support inbox. So far it polls Gmail on a loop, skips automated mail, records each conversation in Postgres, and sends a fixed acknowledgement. The agent that decides what to say is not written yet.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
+
+## `pyproject.toml`
+
+Project metadata and dependencies.
+
+- `fastapi` — HTTP app. Today it only serves `/health`.
+- `google-api-python-client` and `google-auth` — talk to Gmail.
+- `psycopg` — Postgres driver. Used by `app/db.py`.
+- `pydantic-ai-slim` — agent framework. No agent is defined yet.
+- `pydantic-settings` and `python-dotenv` — load settings from `.env`.
+- Dev extras: OAuth helper (`google-auth-oauthlib`), notebooks, and evals.
+
+## `app/config.py`
+
+Loads configuration once and exposes it as `settings`.
+
+`load_dotenv()` reads `.env` into the process so both this app and Pydantic AI can see keys such as `ANTHROPIC_API_KEY`.
+
+`Settings` is a `BaseSettings` class. Field names map to environment variables (`google_client_id` → `GOOGLE_CLIENT_ID`). Required fields have no default: Google credentials and `database_url`. The rest have defaults:
+
+| Field | Default | Role |
+|---|---|---|
+| `classifier_model` | `anthropic:claude-haiku-5-5` | Cheap model for sorting mail (not wired up yet) |
+| `agent_model` | `anthropic:claude-sonnet-5-5` | Model that will draft replies (not wired up yet) |
+| `poll_interval_seconds` | `60` | How often to check the inbox (not wired up yet) |
+| `dashboard_username` | `admin` | Dashboard login (not wired up yet) |
+| `dashboard_password` | empty | Dashboard login |
+
+`settings = Settings()` builds that object at import time. Missing required env vars fail immediately.
+
+## `app/main.py`
+
+The FastAPI app.
+
+- `app` — the application object, titled "AI customer support".
+- `health()` — `GET /health` returns `{"status": "ok"}`. Used to check that the server is up.
+
+## `app/__init__.py`
+
+Empty. It marks `app` as a Python package so `from app.config import settings` works.
+
+## `app/gmail.py`
+
+The Gmail client. It does not decide what to reply. It signs in, finds new mail, reads threads, sends a reply in the same conversation, and applies labels.
+
+Constants:
+
+- `SCOPES` — `gmail.modify`, so the app can read, send, and change labels.
+- `PROCESSED_LABEL` — `ai-processed`. Mail with this label is skipped next time.
+- `ESCALATED_LABEL` — `needs-human`. A person should take the thread.
+
+### `Gmail`
+
+`__init__` builds Google credentials from the refresh token in settings (no access token is stored; Google issues a fresh one from the refresh token). It creates a Gmail v1 client, stores `users` for shorter calls, reads this mailbox's address into `self.address`, and calls `_ensure_labels()`.
+
+`_ensure_labels()` lists existing labels and creates `ai-processed` and `needs-human` if they are missing. Returns `{label name: label id}`.
+
+`list_new_message_ids(max_results=10)` searches `in:inbox` and excludes `ai-processed`. Returns up to 10 message ids.
+
+`get_message(message_id)` fetches one message in full format (headers, body parts, labels).
+
+`get_thread(thread_id)` fetches every message in that conversation.
+
+`add_label(message_id, name)` adds one of the two known labels by id.
+
+`is_escalated(thread)` is true when any message in the thread already has `needs-human`.
+
+`find_reply(message)` returns the reply this mailbox already sent to that exact message, or `None`. It looks through the thread for a `SENT` message whose `In-Reply-To` contains the original's `Message-ID`. Matching on the message rather than the thread means a customer's follow-up still gets its own reply.
+
+`send_reply(message, body)` builds a plain-text reply:
+
+- `To` is `Reply-To` if present, otherwise `From`.
+- Subject gets a `Re:` prefix when it does not already have one.
+- `In-Reply-To` and `References` point at the original `Message-ID`, and `threadId` is sent with the message, so Gmail keeps it in the same thread.
+- `Auto-Submitted: auto-replied` marks the mail as machine-written (RFC 3834), so other auto-responders know not to answer it.
+- The raw RFC822 bytes are URL-safe base64, which is what the Gmail send API expects.
+
+### Helpers
+
+`get_headers(message)` turns the header list into a dict with lowercased names (`from`, `subject`, `message-id`).
+
+`get_body(message)` walks MIME parts and returns the first `text/plain` body. If none exists, it returns Gmail's short `snippet`.
+
+`has_attachments(message)` is true when any MIME part has a filename.
+
+`strip_quoted(text)` drops quoted history that mail clients append: lines starting with `>`, and everything from an `On … wrote:` line downward. The model then sees the new text only.
+
+`format_thread(thread, own_address)` renders the thread oldest-first as plain text. The first line is the subject. Each message is labeled `Harbor & Pine support` when the sender contains this mailbox address, otherwise `Customer`. Bodies go through `strip_quoted`.
+
+## `app/db.py`
+
+Every Postgres read and write. It is the database sibling of `gmail.py`: it holds no
+judgement, just the SQL. `pipeline.py` is its only caller.
+
+Each function matches one step of the per-email flow, and each is written to be safe to
+run twice, because the poller retries.
+
+`connect()` returns a connection with two settings:
+
+- `autocommit=True` — every `execute` commits on its own. There are no explicit
+  transactions, so each function below is atomic *by itself* but not with its neighbours.
+- `row_factory=dict_row` — rows come back as dicts, so `row["id"]` works instead of
+  `row[0]`.
+
+### `start_event(gmail_message_id)`
+
+Claims a message, and the most interesting query in the file. Returns the new
+`{id, attempts}` row, or `None` when the message must not be handled.
+
+```sql
+insert into events (gmail_message_id) values (%s)
+on conflict (gmail_message_id) do update
+  set attempts = events.attempts + 1, status = 'processing', error = null
+  where events.status = 'failed'
+returning id, attempts
+```
+
+Three cases fall out of it:
+
+| State of the message | What happens | Returns |
+|---|---|---|
+| Never seen | the `insert` succeeds | `{id, attempts: 1}` |
+| Seen, `status = 'failed'` | the `do update` runs: attempts +1, back to `processing`, error cleared | `{id, attempts: n+1}` |
+| Seen, `processing` / `processed` / `skipped` | the `where` blocks the update, so no row changes | `None` |
+
+The trick is the `where` on the `do update`. `returning` only yields rows that were
+actually inserted or updated, so a blocked update produces no row and `fetchone()` gives
+`None`. One statement therefore answers "is this mine to work on?" with no read-then-write
+race: two pollers running at once cannot both get a row for the same message.
+
+This is what closes the double-send gap described in
+[ARCHITECTURE.md](ARCHITECTURE.md) — the claim is written *before* the reply is sent,
+rather than the Gmail label being written after.
+
+### `finish_event(event_id, status, result)`
+
+Marks the work done: sets `status`, stores `result` as `jsonb` via `psycopg`'s `Jsonb`
+wrapper (which is what turns a Python dict into a JSON parameter), and stamps
+`processed_at = now()`.
+
+### `fail_event(event_id, error)`
+
+Sets `status = 'failed'` and the error text. Deliberately does **not** set
+`processed_at`, because the message is not finished — `start_event` will pick it up again
+on the next poll.
+
+### `upsert_ticket(gmail_thread_id, customer_email, subject)`
+
+Finds or creates the ticket for a thread and returns its `id`.
+
+The `on conflict ... do update set updated_at = now()` looks pointless but is not: with
+`do nothing`, Postgres returns no row on a conflict, so `returning id` would come back
+empty and the caller would have to issue a second `select`. Touching `updated_at` forces
+a row to be returned, so finding and creating take the same single round trip.
+
+On conflict the `customer_email` and `subject` are left alone — the first message in a
+thread sets them.
+
+### `update_ticket(ticket_id, status, category=None, proposed_action=None)`
+
+Writes the classifier's and agent's conclusions. Note the two columns behave differently:
+`category = coalesce(%s, category)` keeps the existing value when `None` is passed, while
+`proposed_action = %s` overwrites with `None`. So a category survives a later update but a
+proposed action is cleared unless given again.
+
+### `save_message(ticket_id, gmail_message_id, direction, from_address, body)`
+
+Appends one email to a ticket, in either direction. `on conflict (gmail_message_id) do
+nothing` makes a repeat harmless, which is what lets the whole pipeline be retried.
+
+### Known gaps
+
+Three things this file does not handle yet:
+
+- **A crash leaves a message stuck.** If the process dies mid-handling, the row stays at
+  `status = 'processing'` and `start_event` will return `None` for it forever. Recovering
+  needs a timeout in that `where` clause, something like
+  `or (events.status = 'processing' and events.created_at < now() - interval '10 minutes')`.
+- **No transaction spans two calls.** With `autocommit=True`, a crash between
+  `upsert_ticket` and `save_message` leaves a ticket with no message in it.
+- **A new connection per call.** Every function opens and closes its own connection, so a
+  single email costs several TCP and TLS handshakes to a hosted database. Fine at one
+  email a minute; the fix is one connection or a pool held by the poller.
+
+## `app/guards.py`
+
+One function, and the reason it exists is that the app now sends mail.
+
+`skip_reason(message, headers, own_address)` returns a string saying why the bot must
+**not** answer a message, or `None` when it may. It is pure: no network, no database,
+just the message dict and headers that `gmail.py` already produced. That is why it is its
+own module rather than a few `if`s inside `process()` — it can be tested against
+handmade header dicts without a mailbox.
+
+Four checks, in order:
+
+| Check | Catches |
+|---|---|
+| `"SENT" in message["labelIds"]` | mail this account sent, including the bot's own replies |
+| `From` address equals `own_address` | the same thing again, when the label is absent |
+| `Auto-Submitted` header present and not `no` | other robots: autoresponders, bounces, vacation replies |
+| `Precedence: bulk` / `list` / `junk` | newsletters and mailing lists |
+
+### Why this matters: mail loops
+
+Without these checks, one out-of-office autoresponder is enough to hang the system. The
+bot answers the customer, the customer's vacation responder answers the bot, the bot
+answers the responder, and the two machines email each other until someone notices. Both
+sides burn API quota and the mailbox fills with noise.
+
+`Auto-Submitted` is the standard defence, defined in RFC 3834 for exactly this purpose.
+The header is absent on ordinary human mail, which is why the check defaults to `"no"`:
+absent means "a person sent this". Anything else — `auto-replied`, `auto-generated` — is
+a machine, and machines do not get answered.
+
+`Precedence` is the older, informal convention that predates it. Mailing lists and bulk
+senders still set it, so both are worth checking.
+
+The first two checks are belt and braces for the same hazard: the bot replying to itself.
+A reply lands in its own thread, so if that message ever came back through
+`list_new_message_ids()`, the `SENT` label stops it, and the `From` comparison stops it
+even if Gmail's labelling surprises us.
+
+The other half of RFC 3834 is marking what *we* send. `send_reply()` in `gmail.py` does
+that, so two copies of this bot would not answer each other.
+
+### What it does not guard
+
+- **It does not check whether a human has taken the thread.** `gmail.py` has
+  `is_escalated(thread)`, which looks for the `needs-human` label, and nothing calls it.
+  The bot will cheerfully acknowledge a new message in a thread a colleague is already
+  handling.
+- **It does not look at the sender's local part**, so mail from a `no-reply@` address that
+  sets no headers still gets a reply into the void. Most such senders do set
+  `Auto-Submitted`, so this is a small hole.
+
+## `app/pipeline.py`
+
+What happens to one email. The poller finds the work; this file decides what to do with
+it, and it is the only module that imports both `gmail.py` and `db.py`.
+
+It is split in two on purpose:
+
+- `handle_message()` — **bookkeeping.** Claiming, labelling, recording the outcome,
+  retry policy. Knows nothing about support.
+- `process()` — **the work.** Everything that is specific to handling a customer email.
+  Returns `(status, result)` and lets exceptions escape.
+
+The split means the retry and claim logic is written once and does not have to be
+revisited as `process()` grows into classifying, drafting and replying.
+
+- `MAX_ATTEMPTS = 3` — how many times one email may be tried before it is abandoned.
+- `ACKNOWLEDGEMENT` — the fixed reply text, signed "Harbor & Pine support" to match the
+  role name `format_thread()` uses. A placeholder until the agent writes real replies.
+
+### `handle_message(gmail, message_id)`
+
+```
+db.start_event(message_id)
+├── None  → already claimed, done, or in flight
+│          add ai-processed, return
+└── row   → try process()
+           ├── ok    → add ai-processed, finish_event(), log
+           └── raise → fail_event()
+                       attempts >= 3 ?  add ai-processed  (give up)
+                       re-raise
+```
+
+**The claim comes first.** `start_event()` is called before the message is even fetched,
+so the database — not the Gmail label — is what stops an email being handled twice. This
+is the inversion described in [ARCHITECTURE.md](ARCHITECTURE.md): the label is now a
+convenience for whoever reads the mailbox, not the safety mechanism.
+
+**The `None` branch labels and returns.** `start_event()` returns `None` when the message
+is already `processing`, `processed` or `skipped`. Labelling it here reconciles the two
+systems: the database already considers the message handled, so the missing Gmail label
+is caught up and the message stops coming back in `list_new_message_ids()`.
+
+**On failure the exception is re-raised.** `fail_event()` records it in Postgres, then the
+`raise` lets it reach the poller's own `try/except`, which logs the traceback. Two
+records of the same failure, deliberately: one queryable, one in the log.
+
+**Giving up adds the label.** On the third attempt the message is labelled even though it
+failed, so it leaves the work queue instead of being retried forever. The `events` row
+keeps `status = 'failed'` and the error text, which is the only remaining trace of it.
+
+`MAX_ATTEMPTS` works because `start_event()` returns the attempt count *after* incrementing
+it: attempt 1 returns 1, the retry returns 2, the next returns 3, and `3 >= 3` ends it.
+Three tries in total.
+
+### `process(gmail, message_id, attempts)`
+
+The work, as far as it goes today:
+
+1. `gmail.get_message()` and `get_headers()`.
+2. `skip_reason(...)` from `guards.py`. If it gives a reason, `process()` stops here and
+   returns `("skipped", {"reason": ...})` — **before** any ticket is created. A robot or
+   a newsletter therefore leaves an `events` row and nothing else.
+3. `parseaddr(headers["from"])[1]` — turns `Jane Roe <jane@example.com>` into
+   `jane@example.com`, so `tickets.customer_email` holds an address and not a display
+   name.
+4. `db.upsert_ticket(message["threadId"], ...)` — finds or creates the ticket for the
+   thread. Keying on Gmail's `threadId` is what makes a reply land on the existing ticket
+   rather than opening a new one.
+5. `db.save_message(..., "in", ...)` — stores the inbound email against that ticket.
+6. Reply, at most once. When `attempts > 1`, `gmail.find_reply(message)` first checks
+   whether an earlier attempt already sent the reply before failing. If so, that message
+   is reused; otherwise `gmail.send_reply(message, ACKNOWLEDGEMENT)` sends it. A first
+   attempt skips the lookup, because nothing can have been sent yet.
+7. `db.save_message(ticket_id, sent["id"], "out", ...)` — records the outbound reply, so
+   `messages` finally holds both directions and a thread can be replayed from the database.
+8. `db.update_ticket(ticket_id, "answered")`.
+9. Returns `("processed", {"action": "acknowledged", "resumed": ...})`. `resumed` is true
+   when step 6 found an earlier reply instead of sending one.
+
+**Why ask Gmail and not our own database?** The failure being handled is "the reply went
+out but the database write failed", so the database is the one place that cannot know.
+
+This is also the first time `events.status = 'skipped'` is reachable; before the guards
+existed, `process()` could only return `processed`.
+
+### What this does and does not do yet
+
+It replies, but it does not answer. Every eligible email gets the same fixed
+acknowledgement; no model has read a word of it.
+
+Specifically missing:
+
+- No classification, so `tickets.category` is always null.
+- `tickets.status` only ever becomes `answered` — nothing is ever `escalated`, and
+  `gmail.is_escalated()` is still never called.
+- `knowledge_base` is empty and unread.
+- `proposed_action` is never set.
+
+Note that `status = 'answered'` currently overstates the case: the customer has been
+acknowledged, not helped. When the real agent lands, that value will need to mean
+"actually answered", and acknowledgement will need its own state or none at all.
+
+### Rough edges
+
+- **A stuck message is silently dropped.** If a process dies mid-handling, the row stays
+  at `status = 'processing'` and `start_event()` returns `None` forever. The `None` branch
+  then labels the message, so it also leaves the inbox queue. The email is neither
+  answered nor visible anywhere except as a stale row. The fix belongs in `db.py`: a lease
+  timeout that lets `processing` rows older than a few minutes be re-claimed.
+- **Nothing surfaces an abandoned message.** After three failures the mail is labelled and
+  forgotten; only a query against `events` would find it. The `needs-human` label exists
+  and would be the honest thing to apply instead.
+
+## `app/poller.py`
+
+The long-running loop that watches the inbox. It is a separate process from the FastAPI app in `app/main.py`; the two share only the `app.config` settings and the mailbox.
+
+`logging.basicConfig(...)` is called here, at the entry point, so every module's `logger` prints with a timestamp and level. Library code never configures logging itself.
+
+- `poll_once()` — builds a `Gmail` client, lists new message ids, and calls `handle_message` for each. Each call is wrapped in `try/except`: one bad email is logged with its traceback and the rest still run. Returns how many ids were found.
+- `main()` — logs the interval once, then loops forever: `poll_once()`, log a line only when something was handled, `time.sleep(settings.poll_interval_seconds)`. A failure of the whole poll (for example Gmail being unreachable) is caught too, so the loop survives it and retries after the sleep.
+
+`if __name__ == "__main__": main()` makes it runnable as `uv run python -m app.poller`.
+
+Two layers of `try/except` are deliberate: the inner one protects the loop from one message, the outer one protects the process from one poll.
+
+A new `Gmail` client is built on every poll, which re-runs the Google profile and label lookups each time. Fine at a 30–60 second interval; worth hoisting out if the interval drops.
+
+## `supabase/migrations/20261213151208_create_tables.sql`
+
+The database schema. Four tables, applied to the hosted Supabase project with
+`supabase db push --remote`. `app/db.py` uses every table except `knowledge_base`.
+
+The filename's timestamp prefix is what orders migrations and what Supabase records in
+its migration history, so the file is never renamed or edited once pushed; a change to
+the schema is a new migration file. See [ARCHITECTURE.md](ARCHITECTURE.md#data-model) for how they
+relate.
+
+Every table uses the same two conventions:
+
+- `id bigint generated always as identity primary key` — an internal surrogate key.
+  `generated always` means the app cannot supply its own `id`, so the sequence is the
+  only source.
+- Gmail's own ids (`gmail_message_id`, `gmail_thread_id`) are stored as `text` with a
+  `unique` constraint. These are the *natural* keys: they are how a row is matched back
+  to the mailbox, and the uniqueness is what stops the same email being recorded twice.
+
+`timestamptz` throughout, never `timestamp` — it stores an absolute instant, so a server
+in another timezone reads the same value.
+
+### `events`
+
+One row per email the poller picks up: the machine's own work log.
+
+- `gmail_message_id` `unique` — doubles as a lock. Inserting before work starts means a
+  second attempt on the same email hits a unique violation instead of processing twice.
+- `status` — `processing` → `processed` / `skipped` / `failed`, enforced by a `check`
+  constraint rather than an enum type, so adding a state later is an `alter table`
+  rather than a type migration.
+- `attempts` — starts at 1 and is incremented on retry, so a message that keeps failing
+  can be given up on.
+- `error` — the exception text when `status = 'failed'`.
+- `result` `jsonb` — whatever the agent decided, kept schemaless on purpose while the
+  agent's output shape is still changing.
+- `created_at` / `processed_at` — subtract one from the other for how long handling took.
+
+### `tickets`
+
+One row per conversation, keyed by `gmail_thread_id`. This is the customer-facing view:
+the unit a human would open and close.
+
+- `category` — the classifier's label. Free text, not constrained, because the label set
+  is not settled.
+- `status` — `open` / `answered` / `escalated`. The database version of the `needs-human`
+  Gmail label, with a reason attached.
+- `proposed_action` — what the agent wants to do, for a human to approve.
+- `updated_at` — defaults to `now()` but has no trigger, so the app must set it on every
+  update.
+
+### `messages`
+
+One row per email in a conversation, in both directions.
+
+- `ticket_id` `references tickets (id) on delete cascade` — the only real foreign key in
+  the schema. Deleting a ticket deletes its messages; the reverse is impossible, because
+  a message cannot exist without a ticket (`not null`).
+- `direction` — `in` from the customer, `out` from the agent. Both are stored, so a
+  thread can be replayed from the database alone.
+- `body` — the cleaned text, after `strip_quoted`, not the raw MIME.
+- `messages_ticket_id_idx` — Postgres indexes a primary key and a unique column
+  automatically, but not a foreign key. "Give me this ticket's messages" is the most
+  common query in the app, so that index is created by hand.
+
+### `knowledge_base`
+
+The support content the agent answers from — refund windows, shipping times, policy.
+Not linked to anything: it is reference data, read on every reply and written by hand.
+
+- `unique (section, title)` — a composite key, so the same title can appear under two
+  sections but not twice in one.
+
+### Row level security
+
+The last four statements enable RLS on every table. With RLS on and **no policies
+written**, the Supabase API roles (`anon`, `authenticated`) can read nothing — the
+default is deny.
+
+That is intentional for now: the Python app connects straight to Postgres over
+`DATABASE_URL` as the owning role, which bypasses RLS entirely, so the poller is
+unaffected. A dashboard that talks to the Supabase Data API instead will need explicit
+policies before it can see a single row.
+
+## `scripts/gmail_check.py`
+
+Manual smoke test for the Gmail client. Run it by hand; the app does not import it.
+
+It builds a `Gmail` client, prints the connected address, then takes the newest unprocessed inbox message (`list_new_message_ids(max_results=1)`). It prints the sender, subject, and the first 500 characters of the plain-text body. It then calls `send_reply` with the fixed text "Thanks, we received your email." and prints `Reply sent`.
+
+It assumes at least one unprocessed inbox message exists. It does not add `ai-processed`, so the same message stays eligible the next time the script runs.
+
+## `scripts/get_refresh_token.py`
+
+One-off script, not part of the running app. It opens a local browser login using `credentials.json` (the OAuth client file from Google Cloud) and the same `gmail.modify` scope.
+
+`run_local_server(..., access_type="offline", prompt="consent")` forces Google to return a refresh token. The script prints `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REFRESH_TOKEN` so they can be copied into `.env`.
+
+## `.env.example`
+
+Template of required environment variables. Copy it to `.env` and fill in real values. `.env` holds secrets and is not documented here.
+
+## `.gitignore`
+
+Keeps generated Python files, the virtualenv, `credentials.json`, and a future dashboard build out of git.
