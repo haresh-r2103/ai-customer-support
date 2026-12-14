@@ -4,8 +4,9 @@ A support inbox assistant for Gmail, built in Python. It watches a mailbox, answ
 from a knowledge base using Claude, and hands difficult emails to a person. Every conversation
 is recorded in Postgres.
 
-**Status: work in progress.** The full email flow is connected, but it has only been tested
-offline with scripted AI answers. The quality of real AI replies has not been tested yet.
+**Status: work in progress.** The full email flow is connected. It has been tested offline with
+scripted AI answers and with a few real AI calls, but not yet with a larger set of questions or a
+live mailbox.
 
 ## What it does
 

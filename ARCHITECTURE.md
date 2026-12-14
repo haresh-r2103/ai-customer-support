@@ -4,8 +4,8 @@ How the parts of this project fit together. For a file-by-file explanation of wh
 piece of code does, see [learning.md](learning.md).
 
 Status: the whole email flow is connected. Each eligible email is classified, then answered by
-the AI or handed to a colleague. It has been tested offline with scripted AI answers, not yet
-with real ones. The dashboard does not exist. Planned parts are marked *(planned)* throughout.
+the AI or handed to a colleague. It has been tested offline with scripted AI answers, and
+with a few real AI calls that sent no email. The dashboard does not exist. Planned parts are marked *(planned)* throughout.
 
 ## The idea in one paragraph
 

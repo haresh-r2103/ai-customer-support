@@ -471,7 +471,9 @@ Reads an email thread and decides what it is about and whether a person must han
 `decide()` in `decide.py` calls it first.
 
 `INSTRUCTIONS` is the prompt. It describes each section, lists when to set `needs_human`,
-and says how to write the acknowledgement.
+and says how to write the acknowledgement. A damaged or incomplete product belongs to its
+product section, even when the warranty may apply; `returns-and-warranty` is for questions
+about how those work.
 
 `classifier` is a Pydantic AI `Agent`, built once at import time from
 `settings.classifier_model`. `output_type=Classification` is what makes it return a checked
@@ -668,6 +670,12 @@ the customer's language.
 
 Checks 1 and 2 come before the agent, so those emails never pay for the larger model.
 
+### `describe_action(step, issue)`
+
+Builds the text for `proposed_action`: the step, then the part numbers, order number and days
+since delivery that are known. For example `ship-panels: HP-S3-04, order 112-...`. A colleague
+can act on that without rereading the email. The step always comes first, before the colon.
+
 ### Four problems we fixed
 
 1. **An invalid AI answer crashed it.** After two bad answers, `write_reply()` raises
@@ -681,8 +689,25 @@ Checks 1 and 2 come before the agent, so those emails never pay for the larger m
 4. **A split seam gave `proposed_action="escalate"`**, which says nothing. It is now `None`,
    and the reason names the problem.
 
-We checked every path above with fake models, which cost nothing. The quality of real replies
-is not tested yet.
+We checked every path above with fake models, which cost nothing.
+
+### First test with the real AI
+
+Question: "Panel 4 of my HP-S3 is cracked", with an order number. The outcome was right: the
+agent worked out part `HP-S3-04`, and the rules sent it to a colleague as `ship-panels`. It
+also showed two problems that fake models could not:
+
+1. **The classifier chose `returns-and-warranty` instead of `shelving`.** The agent recovered by
+   looking up `shelving` itself, but the ticket would have had the wrong category. Its prompt
+   described that section as covering "any product", so we narrowed it. The agent then also
+   needed fewer model calls: 2 instead of 4.
+2. **The colleague only saw `ship-panels`.** The part and order numbers were found, then
+   dropped. `describe_action()` now includes them.
+
+The same question now gives the right section and the full action. Two warranty and returns
+questions still go to `returns-and-warranty`, and a split seam goes to `paddle-boards`. This is
+a handful of runs, and a model can answer differently each time, so it is not proof of
+quality. A larger set of test questions is still needed.
 
 ### Known gaps
 
@@ -754,7 +779,7 @@ the unit a human would open and close.
   is not settled.
 - `status` — `open` / `answered` / `escalated`. The database version of the `needs-human`
   Gmail label, with a reason attached.
-- `proposed_action` — what the agent wants to do, for a human to approve.
+- `proposed_action` — the suggested step and its details, for a human to approve.
 - `updated_at` — defaults to `now()` but has no trigger, so the app must set it on every
   update.
 
