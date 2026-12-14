@@ -1,18 +1,23 @@
 # AI customer support
 
-A support inbox assistant for Gmail, built in Python. It watches a mailbox, records each
-conversation in Postgres, and replies in the same email thread.
+A support inbox assistant for Gmail, built in Python. It watches a mailbox, answers customers
+from a knowledge base using Claude, and hands difficult emails to a person. Every conversation
+is recorded in Postgres.
 
-**Status: work in progress.** Every eligible email currently gets the same fixed
-acknowledgement. No AI model is connected yet.
+**Status: work in progress.** The full email flow is connected, but it has only been tested
+offline with scripted AI answers. The quality of real AI replies has not been tested yet.
 
-| Working now | Planned |
-|---|---|
-| Polls Gmail for new mail | Classify each email |
-| Skips newsletters, auto-replies and its own mail | Draft replies from a knowledge base |
-| Saves tickets and messages to Postgres | Hand difficult threads to a person |
-| Sends an acknowledgement in the same thread | Dashboard |
-| Retries failed emails without replying twice | |
+## What it does
+
+1. Polls Gmail for new mail, and skips newsletters, auto-replies and its own messages.
+2. Classifies each email with a small, cheap model.
+3. Drafts a reply with a larger model that looks up facts in the knowledge base.
+4. Checks the draft in plain Python, then sends it in the same thread. If a check fails, or the
+   customer needs a person, it sends a short acknowledgement and adds the Gmail label
+   `needs-human`.
+5. Saves the ticket, the messages and the decision to Postgres.
+
+Failed emails are retried without replying twice. A dashboard is planned.
 
 ## Requirements
 
@@ -20,6 +25,7 @@ acknowledgement. No AI model is connected yet.
 - A Gmail account to use as the support mailbox
 - A Google Cloud project with the Gmail API enabled
 - A [Supabase](https://supabase.com) project and the Supabase CLI
+- An [Anthropic API key](https://console.anthropic.com). API calls are paid.
 
 ## Setup
 
@@ -60,22 +66,42 @@ Copy the Postgres connection string from the Supabase dashboard into `DATABASE_U
 |---|---|---|
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | Yes | Gmail access |
 | `DATABASE_URL` | Yes | Postgres connection |
+| `ANTHROPIC_API_KEY` | Yes | Access to the AI models |
+| `CLASSIFIER_MODEL`, `AGENT_MODEL` | Optional | Which models to use. The defaults are Claude Haiku 5.5 and Sonnet 5.5 |
 | `POLL_INTERVAL_SECONDS` | Optional | Seconds between inbox checks |
-| `ANTHROPIC_API_KEY`, `CLASSIFIER_MODEL`, `AGENT_MODEL` | Not yet | For the planned AI steps |
 | `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD` | Not yet | For the planned dashboard |
 
 Never commit `.env` or `credentials.json`. Both are in `.gitignore`.
 
+**5. Load the knowledge base**
+
+The files in `knowledge_base/` hold the facts the AI may use. Edit them for your own store, then
+copy them into the database:
+
+```sh
+uv run python -m scripts.seed_knowledge
+```
+
+Run this again after every edit. It does not delete entries whose heading you renamed or removed.
+
+The sample content is for a store called Harbor & Pine. The store name, the topics and the
+product rules are also written into the code in `app/ai/`, so change those too.
+
 ## Run
 
-> **This sends real email.** On each check, the poller replies to up to 10 emails in the
-> inbox that it has not handled before, including old ones. Use a test mailbox first.
+> **This sends real, AI-written email.** On each check, the poller handles up to 10 emails in
+> the inbox that it has not handled before, including old ones. No one approves a reply before
+> it is sent. Use a test mailbox first.
+>
+> Customer emails are sent to the Anthropic API and stored in your database.
 
 ```sh
 uv run python -m app.poller
 ```
 
-Handled emails get the Gmail label `ai-processed`. Stop the poller with `Ctrl+C`.
+Handled emails get the Gmail label `ai-processed`. While any message in a thread has
+`needs-human`, the AI does not reply in that thread. Remove the label from every message to hand
+the thread back. Stop the poller with `Ctrl+C`.
 
 The web API is a separate process and is not needed for email. It only has a health check:
 

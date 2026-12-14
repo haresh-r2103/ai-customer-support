@@ -18,10 +18,16 @@ def start_event(gmail_message_id: str) -> dict | None:
             on conflict (gmail_message_id) do update
               set attempts = events.attempts + 1, status = 'processing', error = null
               where events.status = 'failed'
-            returning id, attempts
+            returning id, attempts, result
             """,
             (gmail_message_id,),
         ).fetchone()
+
+
+def save_decision(event_id: int, decision: dict) -> None:
+    """Store the decision before the reply is sent, so a retry knows what was decided."""
+    with connect() as conn:
+        conn.execute("update events set result = %s where id = %s", (Jsonb(decision), event_id))
 
 
 def finish_event(event_id: int, status: str, result: dict) -> None:

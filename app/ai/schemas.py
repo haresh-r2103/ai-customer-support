@@ -40,6 +40,11 @@ class AgentReply(BaseModel):
     issue: Issue | None = Field(
         default=None, description="Fill in when the customer reports a problem with a product"
     )
+    customer_steps: list[Literal["valve-check", "ask-details"]] = Field(
+        default_factory=list,
+        description="What the reply asks the customer to do: valve-check when it explains the valve "
+        "check, ask-details when it asks for missing details such as the order number",
+    )
 
 
 class Decision(BaseModel):

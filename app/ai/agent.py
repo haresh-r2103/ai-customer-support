@@ -4,6 +4,7 @@ import re
 from pydantic_ai import Agent, ModelRetry, RunContext
 
 from app import db
+from app.ai.rules import CUSTOMER_STEPS, resolve_issue
 from app.ai.schemas import AgentReply
 from app.config import settings
 
@@ -59,6 +60,13 @@ def check_reply(ctx: RunContext[None], output: AgentReply) -> AgentReply:
     # "AI" is case-sensitive: lowercase "ai" is an ordinary word in French ("j'ai") and Italian.
     if re.search(r"\bAI\b|(?i:\b(artificial intelligence|knowledge base)\b)", output.reply):
         raise ModelRetry("Do not mention AI or the knowledge base in the reply.")
+    if output.action == "reply" and output.issue:
+        step = resolve_issue(output.issue)
+        if step in CUSTOMER_STEPS and step not in output.customer_steps:
+            raise ModelRetry(
+                f"The next step for this issue is {step}. Write a reply that asks the customer "
+                "to do it, and include it in customer_steps."
+            )
     return output
 
 

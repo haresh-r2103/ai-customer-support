@@ -3,20 +3,17 @@
 How the parts of this project fit together. For a file-by-file explanation of what each
 piece of code does, see [learning.md](learning.md).
 
-Status: the mailbox loop and the database are live, and the app sends a fixed
-acknowledgement to every eligible email. The classifier and reply agent are
-written but not connected to the email flow yet, so nothing is
-classified, drafted or escalated; the dashboard does not exist. Planned parts are marked
-*(planned)* throughout.
+Status: the whole email flow is connected. Each eligible email is classified, then answered by
+the AI or handed to a colleague. It has been tested offline with scripted AI answers, not yet
+with real ones. The dashboard does not exist. Planned parts are marked *(planned)* throughout.
 
 ## The idea in one paragraph
 
 A support mailbox is polled on a loop. Each new email is pulled from Gmail, checked
 against a set of guards that decide whether a robot may answer it at all, and then —
-today — acknowledged in the same Gmail thread; in time, classified and answered by an LLM
-or labelled for a human. Every email keeps a label in Gmail so it is
-never handled twice, and the outcome will also be recorded in Postgres so a dashboard
-can show what the agent did.
+classified and either answered by an LLM in the same Gmail thread or labelled for a human.
+Every email keeps a label in Gmail so it is never handled twice, and the outcome is recorded
+in Postgres so a dashboard *(planned)* can show what the agent did.
 
 ## Processes
 
@@ -59,15 +56,16 @@ and a slow LLM call never blocks an HTTP request.
          │       reason → 'skipped', no ticket     │
          │  4. upsert_ticket() + save_message in   │
          │  5. retry? find_reply() in Gmail        │
-         │       none found → send_reply()         │
-         │  6. save_message out                    │
-         │  7. update_ticket('answered')           │
-         │  8. add ai-processed                    │
-         │  9. finish_event()                      │
+         │       found → skip to 9                 │
+         │  6. is_escalated() → 'skipped'          │
+         │  7. decide()        app/ai/             │
+         │  8. save_decision(), send_reply()       │
+         │  9. save_message out                    │
+         │ 10. ticket 'answered', or 'escalated'   │
+         │       + needs-human label               │
+         │ 11. add ai-processed                    │
+         │ 12. finish_event()                      │
          │     on error: fail_event(), 3 tries     │
-         │                                         │
-         │  planned: call app/ai/ to classify and  │
-         │  draft; escalate to needs-human         │
          └─────────────────────────────────────────┘
                                │
                                ▼
@@ -123,9 +121,9 @@ anything above it.
   database exists. It splits again internally: `handle_message()` does the bookkeeping
   (claim, label, record, retry) and `process()` does the work, so the retry policy is
   written once and does not change as the agent grows.
-- **`app/ai/`** holds the model code, and is not connected yet: `pipeline.py` will call it
-  *(planned)*. `classifier.py` and `agent.py` both use `schemas.py` and `config.py`. The
-  agent also reads `db.py`, through two read-only tools, and never touches Gmail. So the
+- **`app/ai/`** holds the model code. `pipeline.py` calls `decide()`, the only entry point. `decide.py` runs `classifier.py`, `agent.py`
+  and `rules.py` in order. `rules.py` is the pure one, like `guards.py`: product policy with
+  no I/O. The agent also reads `db.py`, through two read-only tools, and never touches Gmail. So the
   model cannot send mail or change data; only the pipeline can.
 - **`poller.py`** only answers "when". It owns logging configuration and the retry
   behaviour.
@@ -140,7 +138,7 @@ without Gmail in the loop, and `gmail_check.py` can exercise Gmail without the a
 | Which mail was handled | Gmail label `ai-processed` | Survives restarts and needs no database. Gmail is already the source of truth. |
 | Which thread a human owns | Gmail label `needs-human` | Visible to the support team in their own inbox, not only in a dashboard. |
 | Conversation history | The Gmail thread | No need to mirror it; `get_thread` + `format_thread` rebuild the model's context on demand. |
-| What the agent decided and why | Postgres, via `db.py` — live: tickets, mail both directions, skip reasons; no model decisions yet | Needed for the dashboard, metrics and evals — things Gmail cannot answer. See [Data model](#data-model). |
+| What the agent decided and why | Postgres, via `db.py` — tickets, mail in both directions, skip reasons, and each decision in `events.result` | Needed for the dashboard, metrics and evals — things Gmail cannot answer. See [Data model](#data-model). |
 | Support content | `knowledge_base/*.md`, copied to Postgres by the seed script | Reviewed and versioned like code; the table is a copy for the agent to query. |
 | Credentials and models | `.env` → `settings` | Never in code; `.env` is git-ignored. |
 
@@ -161,9 +159,23 @@ worker retrying after a partial success: if the reply goes out and the next data
 fails, the event is marked `failed` and the next poll runs `process()` again from the top.
 Every other step repeats harmlessly; sending does not.
 
-So on a retry, `process()` calls `gmail.find_reply()` before sending, and reuses the
-earlier reply if there is one. It asks Gmail because Gmail is the only system certain to
-know whether a send happened; our database may be exactly what failed.
+So on a retry, `process()` calls `gmail.find_reply()` before sending. It asks Gmail because
+Gmail is the only system certain to know whether a send happened; our database may be exactly
+what failed.
+
+Finding a reply is not enough, because the ticket also needs to know what was decided. So the
+decision is saved to `events.result` *before* sending. A retry that finds a reply reads the
+decision back and finishes the saving, without asking the AI again. A reply with no saved
+decision was written by a colleague, so the email is skipped.
+
+### What the AI remembers
+
+Nothing, between emails. Each run gets the full Gmail thread as text, so a customer who replies
+in the same thread is answered with the whole conversation in view. A new email starts a new
+thread and a new ticket, with no link to earlier ones. While a thread has `needs-human`, the AI
+stays out of it.
+
+### Known hole
 
 One hole remains:
 
@@ -336,8 +348,7 @@ Two models, chosen per task, both configurable in `.env`:
 | `CLASSIFIER_MODEL` | `anthropic:claude-haiku-5-5` | A cheap pass over every email: is this support, spam, or something a human must see. |
 | `AGENT_MODEL` | `anthropic:claude-sonnet-5-5` | Drafting the actual reply, only for mail that survives the classifier. |
 
-Both are written, in `app/ai/classifier.py` and `app/ai/agent.py`, but the pipeline does not
-call them yet. The split exists so the expensive model runs on a fraction of the
+They are called from `app/ai/classifier.py` and `app/ai/agent.py`. The split exists so the expensive model runs on a fraction of the
 volume. `pydantic-ai-slim` is the agent framework, and `pydantic-evals` is in the dev
 group to score the agent's replies offline.
 
@@ -345,31 +356,38 @@ group to score the agent's replies offline.
 
 Models will return typed objects, not free text. `app/ai/schemas.py` defines them, so the
 pipeline can branch on fields and an invalid answer is rejected before anything acts on it.
-`classify()` and `write_reply()` cover the two model steps below. `Decision`, the checks
-before it, and the link to the pipeline are *(planned)*:
+`decide()` runs everything below:
 
 ```
 email ──► CLASSIFIER_MODEL ──► Classification
-                                 ├── needs_human ──► escalate
+                                 ├── attachments or needs_human ──► escalate
                                  └── section
                                         │
                                         ▼
                                AGENT_MODEL  ◄──tools──►  db.list_sections()
                                         │                db.get_section()
                                         ▼
-                               check_reply()  ──► AgentReply  (+ Issue)
+                               check_reply()  ──► AgentReply  (+ Issue ──► rules.py)
                                                    │
                                                    ▼
-                                     checks in code ──► Decision ──► reply / escalate
+                                  checks in decide() ──► Decision ──► reply / escalate
 ```
 
 The agent looks facts up itself instead of being handed one section, because a question can
 span two topics, such as a shelving problem that also needs the warranty rules.
 
-The model proposes and code decides. `check_reply()` already rejects empty replies and any
-mention of AI. `AgentReply` reports whether it had enough information
-and whether it promises an action, so code can turn a risky draft into an escalation. Those
-are the model's own claims: a safeguard, not a guarantee.
+The model proposes and code decides. `check_reply()` rejects empty replies, any mention of
+AI, and drafts that skip the step the rules require. `AgentReply` reports whether it had
+enough information and whether it promises an action, and `decide()` turns a risky draft into
+an escalation. Those are the model's own claims: a safeguard, not a guarantee.
+
+**One agent, not one per product.** Paddle boards and shelving differ mostly in the steps to
+follow, and those live in `rules.py` as plain Python. Separate agents would add prompts to
+maintain and make a wrong classification more costly. Worth revisiting if there are many more
+products, or if tests show the agent mixing them up.
+
+**Two kinds of AI failure.** An invalid answer is escalated, because a colleague can help right
+away. An API or network error is raised, so the pipeline's normal retry handles it.
 
 ## Directory map
 
@@ -379,11 +397,13 @@ app/
   config.py       settings from .env
   gmail.py        Gmail client + MIME helpers
   db.py           every Postgres query
-  pipeline.py     per-email handling  ← will call ai/
+  pipeline.py     per-email handling  ← calls ai/decide.py
   poller.py       the loop; entry point of the product
   ai/
-    classifier.py   sorts an email thread (not called yet)
-    agent.py        writes the reply using the knowledge base (not called yet)
+    decide.py       runs the AI steps, returns one Decision
+    classifier.py   sorts an email thread
+    agent.py        writes the reply using the knowledge base
+    rules.py        next step for a product problem, in plain Python
     schemas.py      shapes of the AI's answers
   main.py         FastAPI app
 scripts/
