@@ -13,7 +13,7 @@ Project metadata and dependencies.
 - `fastapi` — HTTP app. Today it only serves `/health`.
 - `google-api-python-client` and `google-auth` — talk to Gmail.
 - `psycopg` — Postgres driver. Used by `app/db.py`.
-- `pydantic-ai-slim` — agent framework. No agent is defined yet.
+- `pydantic-ai-slim` — agent framework. Used by `app/ai/classifier.py`.
 - `pydantic-settings` and `python-dotenv` — load settings from `.env`.
 - Dev extras: OAuth helper (`google-auth-oauthlib`), notebooks, and evals.
 
@@ -27,7 +27,7 @@ Loads configuration once and exposes it as `settings`.
 
 | Field | Default | Role |
 |---|---|---|
-| `classifier_model` | `anthropic:claude-haiku-5-5` | Cheap model for sorting mail (not wired up yet) |
+| `classifier_model` | `anthropic:claude-haiku-5-5` | Cheap model for sorting mail. Used by `app/ai/classifier.py`, which the pipeline does not call yet |
 | `agent_model` | `anthropic:claude-sonnet-5-5` | Model that will draft replies (not wired up yet) |
 | `poll_interval_seconds` | `60` | How often to check the inbox (not wired up yet) |
 | `dashboard_username` | `admin` | Dashboard login (not wired up yet) |
@@ -97,9 +97,11 @@ Constants:
 ## `app/db.py`
 
 Every Postgres read and write. It is the database sibling of `gmail.py`: it holds no
-judgement, just the SQL. `pipeline.py` is its only caller.
+judgement, just the SQL. `pipeline.py` calls the event, ticket and message functions;
+`scripts/seed_knowledge.py` uses `connect()`. Nothing calls the two knowledge base readers
+yet.
 
-Each function matches one step of the per-email flow, and each is written to be safe to
+Each write function matches one step of the per-email flow, and each is written to be safe to
 run twice, because the poller retries.
 
 `connect()` returns a connection with two settings:
@@ -174,6 +176,24 @@ proposed action is cleared unless given again.
 
 Appends one email to a ticket, in either direction. `on conflict (gmail_message_id) do
 nothing` makes a repeat harmless, which is what lets the whole pipeline be retried.
+
+### `list_sections()`
+
+Returns the section names in `knowledge_base`, alphabetically and without repeats, for
+example `["brand-and-tone", "escalation-rules", ...]`. It is a table of contents: the
+planned agent can see which topics exist without loading all the text.
+
+### `get_section(section)`
+
+Returns every entry in one section as a list of `{title, content}` dicts. `order by id`
+gives the order they were first inserted, which normally matches the order in the source
+file; a heading added later comes last, wherever it sits in the file. An unknown section
+returns an empty list, not an error.
+
+**Why two functions instead of one that returns everything?** The agent *(planned)* can
+check the list of topics, then load only the one it needs. For a question about a leaking
+board it reads `paddle-boards` and skips `shelving`. Each model call stays smaller and
+cheaper, and the model sees fewer irrelevant facts.
 
 ### Known gaps
 
@@ -336,7 +356,8 @@ Specifically missing:
 - No classification, so `tickets.category` is always null.
 - `tickets.status` only ever becomes `answered` — nothing is ever `escalated`, and
   `gmail.is_escalated()` is still never called.
-- `knowledge_base` is empty and unread.
+- The pipeline never reads `knowledge_base`. `db.py` has the functions for it, but nothing
+  calls them.
 - `proposed_action` is never set.
 
 Note that `status = 'answered'` currently overstates the case: the customer has been
@@ -353,6 +374,97 @@ acknowledged, not helped. When the real agent lands, that value will need to mea
 - **Nothing surfaces an abandoned message.** After three failures the mail is labelled and
   forgotten; only a query against `events` would find it. The `needs-human` label exists
   and would be the honest thing to apply instead.
+
+## `app/ai/schemas.py`
+
+Defines the exact shape of the answers the AI must give back. `classifier.py` uses
+`Classification`; the other classes are groundwork for the reply agent *(planned)*.
+
+**Why it exists:** a model normally returns free text, which code cannot reliably act on.
+Given one of these Pydantic classes as its output type, Pydantic AI asks the model for
+those fields and validates what comes back. An invalid value, such as a made-up section, is
+rejected, and the model can be asked to try again. The `Field(description=...)` texts are
+sent to the model too, so they work as instructions as well as documentation.
+
+`Section` is the list of allowed topics: `paddle-boards`, `shelving`,
+`returns-and-warranty`, `shipping` and `other`. The first four match files in
+`knowledge_base/`. `brand-and-tone` and `escalation-rules` are left out because they are
+rules for the agent, not topics a customer writes about.
+
+### `Classification`
+
+What the email is about. Returned by `classify()` in `classifier.py`.
+
+- `section` — the topic, which is also the name to pass to `get_section()`.
+- `language` — the language of the latest customer message.
+- `needs_human` — true when an "Always escalate" rule applies.
+- `reason` — one sentence explaining the choice.
+- `acknowledgement` — a short note in the customer's language saying a colleague replies.
+
+### `Issue`
+
+The details of a product problem, so code can work with them instead of rereading the email.
+
+- `product` and `problem` — each limited to a fixed list, for example `slow-leak` or
+  `missing-hardware`.
+- `order_number` and `days_since_delivery` — `None` when the customer did not say.
+- `valve_checked` — whether the customer already did the valve check for slow leaks.
+- `part_numbers` — damaged panels, for example `HP-S3-04`.
+
+Nothing checks that `product` and `problem` belong together: a paddle board with
+`damaged-panels` is accepted.
+
+### `AgentReply`
+
+The drafted answer. Meant for the main `agent_model`.
+
+- `action` — `reply` or `escalate`.
+- `reply` — the email text.
+- `reasoning` — which knowledge base entries were used, and why.
+- `enough_information` — the "never guess" rule as a yes/no value.
+- `promises_an_action` — the "never promise a refund, shipment..." rule as a yes/no value.
+- `issue` — an `Issue` when a product problem is reported, otherwise `None`.
+
+The two yes/no fields let code stop a bad reply before it is sent. They are the model's own
+judgement, so they reduce the risk but do not remove it.
+
+### `Decision`
+
+What the app will actually do: `action`, `section`, `reply`, `reason` and an optional
+`proposed_action`. It has no field descriptions, which suggests that our own code fills it
+in after checking the model's answer, not the model.
+
+### To handle when the agent is built
+
+- `other` has no knowledge base file, so `get_section("other")` returns an empty list.
+  Those emails should probably go to a person.
+- `action` is `reply` / `escalate`, but `tickets.status` only accepts `open` / `answered` /
+  `escalated`. The code must translate, or Postgres rejects the update.
+
+## `app/ai/classifier.py`
+
+Reads an email thread and decides what it is about and whether a person must handle it.
+Nothing calls it yet; `process()` in `pipeline.py` is where it will go *(planned)*.
+
+`INSTRUCTIONS` is the prompt. It describes each section, lists when to set `needs_human`,
+and says how to write the acknowledgement.
+
+`classifier` is a Pydantic AI `Agent`, built once at import time from
+`settings.classifier_model`. `output_type=Classification` is what makes it return a checked
+object instead of free text.
+
+`classify(thread)` sends the thread to the model and returns the `Classification`. The input
+is meant to be the text from `format_thread()` in `gmail.py`. Each call is a paid API request
+and needs `ANTHROPIC_API_KEY`. `run_sync` waits for the answer, which suits the poller
+because it handles one email at a time.
+
+Two things to know:
+
+- **The escalation rules exist twice**, in this prompt and in
+  `knowledge_base/escalation-rules.md`. Changing one does not change the other.
+- **Attachments are not covered.** `escalation-rules.md` says to escalate them, but the
+  prompt does not, and the model only sees text. The pipeline should check
+  `has_attachments()` from `gmail.py` itself.
 
 ## `app/poller.py`
 
@@ -372,7 +484,8 @@ A new `Gmail` client is built on every poll, which re-runs the Google profile an
 ## `supabase/migrations/20261213151208_create_tables.sql`
 
 The database schema. Four tables, applied to the hosted Supabase project with
-`supabase db push --remote`. `app/db.py` uses every table except `knowledge_base`.
+`supabase db push --remote`. `app/db.py` covers all four; `knowledge_base` is filled by
+`scripts/seed_knowledge.py`.
 
 The filename's timestamp prefix is what orders migrations and what Supabase records in
 its migration history, so the file is never renamed or edited once pushed; a change to
@@ -437,10 +550,12 @@ One row per email in a conversation, in both directions.
 ### `knowledge_base`
 
 The support content the agent answers from — refund windows, shipping times, policy.
-Not linked to anything: it is reference data, read on every reply and written by hand.
+Not linked to anything: it is reference data, to be read when replying *(planned)*. The text
+is written by hand in `knowledge_base/*.md` and copied in by `scripts/seed_knowledge.py`.
 
 - `unique (section, title)` — a composite key, so the same title can appear under two
-  sections but not twice in one.
+  sections but not twice in one. The seed script relies on it to update an entry instead
+  of duplicating it.
 
 ### Row level security
 
@@ -452,6 +567,46 @@ That is intentional for now: the Python app connects straight to Postgres over
 `DATABASE_URL` as the owning role, which bypasses RLS entirely, so the poller is
 unaffected. A dashboard that talks to the Supabase Data API instead will need explicit
 policies before it can see a single row.
+
+## `knowledge_base/*.md`
+
+**Why it exists:** every customer gets the same fixed reply today. To give real answers,
+the agent *(planned)* needs the actual policies, or it would guess.
+
+The support content, one file per section: `brand-and-tone`, `escalation-rules`,
+`paddle-boards`, `returns-and-warranty`, `shelving` and `shipping`. Edit these files, not
+the database rows, then run the seed script.
+
+Each file starts with a `#` title for human readers. Every `##` heading after it becomes
+one row: the filename is the `section`, the heading is the `title`, and the text below it
+is the `content`. For example, one heading in `shipping.md` becomes:
+
+| section | title | content |
+|---|---|---|
+| `shipping` | `Replacement parts` | "Replacement parts and kits ship from our own warehouse..." |
+
+## `scripts/seed_knowledge.py`
+
+Copies `knowledge_base/*.md` into the `knowledge_base` table. Run it by hand from the
+project root after editing those files:
+
+```sh
+uv run python -m scripts.seed_knowledge
+```
+
+Both details matter. `-m` puts the project root on the import path, so `from app import db`
+works; `python scripts/seed_knowledge.py` fails with `No module named 'app'`. And
+`Path("knowledge_base")` is relative to the current directory.
+
+`parse(path)` splits one file on `"\n## "` and returns a `(section, title, content)` tuple
+per heading. The `[1:]` drops everything before the first `##`, which is the `#` title.
+
+The rest runs as soon as the script starts. It opens one connection, upserts every entry,
+and prints a count per file. `on conflict (section, title) do update` makes it safe to run
+again: an existing entry gets the new content and a new `updated_at`.
+
+**It never deletes.** Renaming or removing a heading or file leaves the old row behind,
+and `get_section()` keeps returning it until it is deleted by hand.
 
 ## `scripts/gmail_check.py`
 

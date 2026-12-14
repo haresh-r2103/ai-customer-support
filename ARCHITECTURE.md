@@ -136,6 +136,7 @@ without Gmail in the loop, and `gmail_check.py` can exercise Gmail without the a
 | Which thread a human owns | Gmail label `needs-human` | Visible to the support team in their own inbox, not only in a dashboard. |
 | Conversation history | The Gmail thread | No need to mirror it; `get_thread` + `format_thread` rebuild the model's context on demand. |
 | What the agent decided and why | Postgres, via `db.py` — live: tickets, mail both directions, skip reasons; no model decisions yet | Needed for the dashboard, metrics and evals — things Gmail cannot answer. See [Data model](#data-model). |
+| Support content | `knowledge_base/*.md`, copied to Postgres by the seed script | Reviewed and versioned like code; the table is a copy for the agent to query. |
 | Credentials and models | `.env` → `settings` | Never in code; `.env` is git-ignored. |
 
 Labels, not a queue, are the idempotency mechanism. The query
@@ -170,7 +171,27 @@ One hole remains:
 
 Defined in `supabase/migrations/20261213151208_create_tables.sql` and applied to the
 hosted Supabase project (`ap-southeast-1`, Postgres 17). `app/db.py`
-reads and writes every table except `knowledge_base`, which is still unused. Field-by-field notes are in [learning.md](learning.md).
+has queries for all four. Field-by-field notes are in [learning.md](learning.md).
+
+`knowledge_base` is filled separately from the email flow. The source of truth is the
+Markdown in `knowledge_base/`; `scripts/seed_knowledge.py` is run by hand to copy it into
+the table. `db.py` can read it back by section, but nothing in the pipeline does so yet:
+the agent that will is *(planned)*.
+
+```
+knowledge_base/*.md ──► scripts/seed_knowledge.py ──► knowledge_base table ──► agent (planned)
+```
+
+Why it is built this way:
+
+- **A knowledge base at all:** the agent must answer from real policies, not guess.
+- **Files as the source, a table as the copy:** Markdown is easy to edit and review in git;
+  the table lets the agent query one section at a time.
+- **Lookup in two steps:** `list_sections()` gives the topics, then `get_section()` loads
+  one. The agent reads only what a question needs, which keeps model calls small.
+
+The cost is that the two can drift: an edited file changes nothing until the script is run
+again, and the script never deletes rows for headings that were renamed or removed.
 
 There is no local database. Docker is not installed on the development machine, so
 `supabase start` cannot run and the hosted project is used for development too — which
@@ -311,9 +332,33 @@ Two models, chosen per task, both configurable in `.env`:
 | `CLASSIFIER_MODEL` | `anthropic:claude-haiku-5-5` | A cheap pass over every email: is this support, spam, or something a human must see. |
 | `AGENT_MODEL` | `anthropic:claude-sonnet-5-5` | Drafting the actual reply, only for mail that survives the classifier. |
 
-Both are *(planned)*. The split exists so the expensive model runs on a fraction of the
+The classifier is written (`app/ai/classifier.py`) but the pipeline does not call it yet;
+the reply agent is *(planned)*. The split exists so the expensive model runs on a fraction of the
 volume. `pydantic-ai-slim` is the agent framework, and `pydantic-evals` is in the dev
 group to score the agent's replies offline.
+
+### Structured output
+
+Models will return typed objects, not free text. `app/ai/schemas.py` defines them, so the
+pipeline can branch on fields and an invalid answer is rejected before anything acts on it.
+`classify()` covers the first step below. The rest, and the link to the pipeline, is
+*(planned)*:
+
+```
+email ──► CLASSIFIER_MODEL ──► Classification
+                                 ├── needs_human ──► escalate
+                                 └── section ──► db.get_section()
+                                                   │
+                                                   ▼
+                               AGENT_MODEL ──► AgentReply  (+ Issue)
+                                                   │
+                                                   ▼
+                                     checks in code ──► Decision ──► reply / escalate
+```
+
+The model proposes and code decides. `AgentReply` reports whether it had enough information
+and whether it promises an action, so code can turn a risky draft into an escalation. Those
+are the model's own claims: a safeguard, not a guarantee.
 
 ## Directory map
 
@@ -325,10 +370,15 @@ app/
   db.py           every Postgres query
   pipeline.py     per-email handling  ← the agent goes here
   poller.py       the loop; entry point of the product
+  ai/
+    classifier.py   sorts an email thread (not called yet)
+    schemas.py      shapes of the AI's answers
   main.py         FastAPI app
 scripts/
   get_refresh_token.py   one-off OAuth consent flow
   gmail_check.py         manual smoke test against the real mailbox
+  seed_knowledge.py      copies knowledge_base/*.md into Postgres
+knowledge_base/   support content, one Markdown file per section
 supabase/
   config.jsonc           local Supabase CLI configuration
   migrations/            schema, applied in filename order
