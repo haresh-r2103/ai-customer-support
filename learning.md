@@ -2,7 +2,7 @@
 
 A running explanation of this project. New files and methods are added here in the same change that creates them.
 
-The app is an AI customer-support inbox. So far it polls Gmail on a loop, skips automated mail, records each conversation in Postgres, and sends a fixed acknowledgement. The agent that decides what to say is not written yet.
+The app is an AI customer-support inbox. So far it polls Gmail on a loop, skips automated mail, records each conversation in Postgres, and sends a fixed acknowledgement. The classifier and the agent that writes real replies exist in `app/ai/`, but the email flow does not call them yet.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 
@@ -13,7 +13,7 @@ Project metadata and dependencies.
 - `fastapi` — HTTP app. Today it only serves `/health`.
 - `google-api-python-client` and `google-auth` — talk to Gmail.
 - `psycopg` — Postgres driver. Used by `app/db.py`.
-- `pydantic-ai-slim` — agent framework. Used by `app/ai/classifier.py`.
+- `pydantic-ai-slim` — agent framework. Used by `classifier.py` and `agent.py` in `app/ai/`.
 - `pydantic-settings` and `python-dotenv` — load settings from `.env`.
 - Dev extras: OAuth helper (`google-auth-oauthlib`), notebooks, and evals.
 
@@ -28,7 +28,7 @@ Loads configuration once and exposes it as `settings`.
 | Field | Default | Role |
 |---|---|---|
 | `classifier_model` | `anthropic:claude-haiku-5-5` | Cheap model for sorting mail. Used by `app/ai/classifier.py`, which the pipeline does not call yet |
-| `agent_model` | `anthropic:claude-sonnet-5-5` | Model that will draft replies (not wired up yet) |
+| `agent_model` | `anthropic:claude-sonnet-5-5` | Model that drafts replies. Used by `app/ai/agent.py`, which the pipeline does not call yet |
 | `poll_interval_seconds` | `60` | How often to check the inbox (not wired up yet) |
 | `dashboard_username` | `admin` | Dashboard login (not wired up yet) |
 | `dashboard_password` | empty | Dashboard login |
@@ -98,8 +98,8 @@ Constants:
 
 Every Postgres read and write. It is the database sibling of `gmail.py`: it holds no
 judgement, just the SQL. `pipeline.py` calls the event, ticket and message functions;
-`scripts/seed_knowledge.py` uses `connect()`. Nothing calls the two knowledge base readers
-yet.
+`scripts/seed_knowledge.py` uses `connect()`; and `app/ai/agent.py` calls the two knowledge
+base readers.
 
 Each write function matches one step of the per-email flow, and each is written to be safe to
 run twice, because the poller retries.
@@ -181,7 +181,7 @@ nothing` makes a repeat harmless, which is what lets the whole pipeline be retri
 
 Returns the section names in `knowledge_base`, alphabetically and without repeats, for
 example `["brand-and-tone", "escalation-rules", ...]`. It is a table of contents: the
-planned agent can see which topics exist without loading all the text.
+agent can see which topics exist without loading all the text.
 
 ### `get_section(section)`
 
@@ -190,7 +190,7 @@ gives the order they were first inserted, which normally matches the order in th
 file; a heading added later comes last, wherever it sits in the file. An unknown section
 returns an empty list, not an error.
 
-**Why two functions instead of one that returns everything?** The agent *(planned)* can
+**Why two functions instead of one that returns everything?** The agent can
 check the list of topics, then load only the one it needs. For a question about a leaking
 board it reads `paddle-boards` and skips `shelving`. Each model call stays smaller and
 cheaper, and the model sees fewer irrelevant facts.
@@ -356,12 +356,12 @@ Specifically missing:
 - No classification, so `tickets.category` is always null.
 - `tickets.status` only ever becomes `answered` — nothing is ever `escalated`, and
   `gmail.is_escalated()` is still never called.
-- The pipeline never reads `knowledge_base`. `db.py` has the functions for it, but nothing
-  calls them.
+- The pipeline never calls `classify()` or `write_reply()`, so nothing from
+  `knowledge_base` reaches a customer.
 - `proposed_action` is never set.
 
 Note that `status = 'answered'` currently overstates the case: the customer has been
-acknowledged, not helped. When the real agent lands, that value will need to mean
+acknowledged, not helped. When the real agent is connected, that value will need to mean
 "actually answered", and acknowledgement will need its own state or none at all.
 
 ### Rough edges
@@ -378,7 +378,8 @@ acknowledged, not helped. When the real agent lands, that value will need to mea
 ## `app/ai/schemas.py`
 
 Defines the exact shape of the answers the AI must give back. `classifier.py` uses
-`Classification`; the other classes are groundwork for the reply agent *(planned)*.
+`Classification`, and `agent.py` uses `AgentReply` with `Issue` inside it. Nothing uses
+`Decision` yet.
 
 **Why it exists:** a model normally returns free text, which code cannot reliably act on.
 Given one of these Pydantic classes as its output type, Pydantic AI asks the model for
@@ -416,7 +417,7 @@ Nothing checks that `product` and `problem` belong together: a paddle board with
 
 ### `AgentReply`
 
-The drafted answer. Meant for the main `agent_model`.
+The drafted answer. Returned by `write_reply()` in `agent.py`.
 
 - `action` — `reply` or `escalate`.
 - `reply` — the email text.
@@ -434,9 +435,9 @@ What the app will actually do: `action`, `section`, `reply`, `reason` and an opt
 `proposed_action`. It has no field descriptions, which suggests that our own code fills it
 in after checking the model's answer, not the model.
 
-### To handle when the agent is built
+### To handle when the pipeline is connected
 
-- `other` has no knowledge base file, so `get_section("other")` returns an empty list.
+- `other` has no knowledge base file, so the agent has nothing to look up for it.
   Those emails should probably go to a person.
 - `action` is `reply` / `escalate`, but `tickets.status` only accepts `open` / `answered` /
   `escalated`. The code must translate, or Postgres rejects the update.
@@ -465,6 +466,102 @@ Two things to know:
 - **Attachments are not covered.** `escalation-rules.md` says to escalate them, but the
   prompt does not, and the model only sees text. The pipeline should check
   `has_attachments()` from `gmail.py` itself.
+
+## `app/ai/agent.py`
+
+Writes the answer to a customer email, using facts from the knowledge base. Nothing calls it
+yet; the pipeline will, after `classify()` *(planned)*.
+
+The classifier makes one model call and returns a label. This one is an *agent*: it can call
+functions ("tools") in a loop, reading what it needs before it answers.
+
+```
+write_reply(thread, section)
+   → the model calls get_section("brand-and-tone"), get_section("escalation-rules"), ...
+   → each tool runs a query in db.py and hands the text back
+   → the model returns an AgentReply
+   → check_reply() accepts it, or sends it back once to be fixed
+```
+
+`INSTRUCTIONS` is the prompt: which sections to read, to answer only from them, when to fill
+in `issue`, what never to promise, when to escalate, and how to write. The tone and
+escalation rules are read from the database, so editing and re-seeding them changes the
+agent without a code change.
+
+`support_agent` is the Pydantic AI `Agent`, built at import time from
+`settings.agent_model`, with `AgentReply` as its output type.
+
+### Tools
+
+`@support_agent.tool_plain` makes a function callable by the model. The docstring is sent to
+the model as the tool's description. `tool_plain` means the function needs no run context.
+Both tools only read, and both log each call, so the log shows what a reply was based on.
+
+- `list_sections()` returns the section names from `db.list_sections()`.
+- `get_section(section)` returns a section as text, with each title as a `##` heading. For an
+  unknown section it raises `ModelRetry`, which is not a crash: the message goes back to the
+  model so that it can correct itself.
+
+### `check_reply(ctx, output)`
+
+Runs on every answer before `write_reply()` returns it. It rejects an empty reply when the
+action is `reply`, and any text containing "AI", "artificial intelligence" or "knowledge
+base". This enforces the rule in code, because a prompt alone can be ignored.
+
+"AI" only matches in capitals, because lowercase "ai" is an ordinary word in French ("j'ai",
+"I have") and Italian ("to the"), and the agent replies in the customer's language. The two
+longer phrases match in any case. The cost is that a lowercase "ai" in English gets through.
+
+### `write_reply(thread, section)`
+
+The function for other code to call. It puts the classifier's section above the thread text,
+runs the agent, and returns the `AgentReply`. It sends nothing. Each run makes several paid
+model calls and needs `ANTHROPIC_API_KEY`.
+
+### Error we hit: French replies were rejected
+
+**What happened:** in a test with a fake model, a normal French reply, "Bonjour, j'ai vu votre
+message", made the agent fail with:
+
+```
+UnexpectedModelBehavior: Exceeded maximum output retries (1)
+```
+
+**Why:** `check_reply()` searched for the word "AI" and ignored case:
+
+```python
+re.search(r"\b(AI|artificial intelligence|knowledge base)\b", output.reply, re.IGNORECASE)
+```
+
+`\b` marks the edge of a word, and an apostrophe counts as an edge. So the "ai" in "j'ai" was
+seen as a separate word and matched "AI". The reply was rejected, the model's second try was
+also French and was rejected too, and with only one retry allowed the run stopped. The error
+names the retry limit, not the real cause, which was the pattern.
+
+**How we fixed it:** ignore case only for the two longer phrases, and match "AI" only in
+capitals:
+
+```python
+re.search(r"\bAI\b|(?i:\b(artificial intelligence|knowledge base)\b)", output.reply)
+```
+
+`(?i:...)` ignores case only inside its brackets, unlike `re.IGNORECASE`, which applies to the
+whole pattern.
+
+**How we checked it:** French, Italian and English replies are now accepted, and replies that
+mention AI or the knowledge base are still rejected. The French reply that failed now gets
+through the whole agent.
+
+**Lesson:** the agent answers in the customer's language, so test any rule about words in more
+than one language.
+
+### Known gaps
+
+- **Only one retry.** Pydantic AI's default is one. A second bad answer, or a second lookup
+  of a missing section in a row, raises `UnexpectedModelBehavior`. The pipeline should turn
+  that into an escalation.
+- **Risky drafts are returned, not blocked.** A reply with `promises_an_action=True` or
+  `enough_information=False` passes `check_reply()`. The caller must check both fields.
 
 ## `app/poller.py`
 
@@ -550,7 +647,7 @@ One row per email in a conversation, in both directions.
 ### `knowledge_base`
 
 The support content the agent answers from — refund windows, shipping times, policy.
-Not linked to anything: it is reference data, to be read when replying *(planned)*. The text
+Not linked to anything: it is reference data, read by the agent's tools. The text
 is written by hand in `knowledge_base/*.md` and copied in by `scripts/seed_knowledge.py`.
 
 - `unique (section, title)` — a composite key, so the same title can appear under two
@@ -571,7 +668,7 @@ policies before it can see a single row.
 ## `knowledge_base/*.md`
 
 **Why it exists:** every customer gets the same fixed reply today. To give real answers,
-the agent *(planned)* needs the actual policies, or it would guess.
+the agent needs the actual policies, or it would guess.
 
 The support content, one file per section: `brand-and-tone`, `escalation-rules`,
 `paddle-boards`, `returns-and-warranty`, `shelving` and `shipping`. Edit these files, not

@@ -4,7 +4,8 @@ How the parts of this project fit together. For a file-by-file explanation of wh
 piece of code does, see [learning.md](learning.md).
 
 Status: the mailbox loop and the database are live, and the app sends a fixed
-acknowledgement to every eligible email. No model is wired in yet, so nothing is
+acknowledgement to every eligible email. The classifier and reply agent are
+written but not connected to the email flow yet, so nothing is
 classified, drafted or escalated; the dashboard does not exist. Planned parts are marked
 *(planned)* throughout.
 
@@ -65,8 +66,8 @@ and a slow LLM call never blocks an HTTP request.
          │  9. finish_event()                      │
          │     on error: fail_event(), 3 tries     │
          │                                         │
-         │  classify / draft (Haiku, Sonnet):      │
-         │  escalate to needs-human:  planned      │
+         │  planned: call app/ai/ to classify and  │
+         │  draft; escalate to needs-human         │
          └─────────────────────────────────────────┘
                                │
                                ▼
@@ -122,6 +123,10 @@ anything above it.
   database exists. It splits again internally: `handle_message()` does the bookkeeping
   (claim, label, record, retry) and `process()` does the work, so the retry policy is
   written once and does not change as the agent grows.
+- **`app/ai/`** holds the model code, and is not connected yet: `pipeline.py` will call it
+  *(planned)*. `classifier.py` and `agent.py` both use `schemas.py` and `config.py`. The
+  agent also reads `db.py`, through two read-only tools, and never touches Gmail. So the
+  model cannot send mail or change data; only the pipeline can.
 - **`poller.py`** only answers "when". It owns logging configuration and the retry
   behaviour.
 
@@ -175,11 +180,10 @@ has queries for all four. Field-by-field notes are in [learning.md](learning.md)
 
 `knowledge_base` is filled separately from the email flow. The source of truth is the
 Markdown in `knowledge_base/`; `scripts/seed_knowledge.py` is run by hand to copy it into
-the table. `db.py` can read it back by section, but nothing in the pipeline does so yet:
-the agent that will is *(planned)*.
+the table. The agent in `app/ai/agent.py` reads it back by section through `db.py`.
 
 ```
-knowledge_base/*.md ──► scripts/seed_knowledge.py ──► knowledge_base table ──► agent (planned)
+knowledge_base/*.md ──► scripts/seed_knowledge.py ──► knowledge_base table ──► app/ai/agent.py
 ```
 
 Why it is built this way:
@@ -332,8 +336,8 @@ Two models, chosen per task, both configurable in `.env`:
 | `CLASSIFIER_MODEL` | `anthropic:claude-haiku-5-5` | A cheap pass over every email: is this support, spam, or something a human must see. |
 | `AGENT_MODEL` | `anthropic:claude-sonnet-5-5` | Drafting the actual reply, only for mail that survives the classifier. |
 
-The classifier is written (`app/ai/classifier.py`) but the pipeline does not call it yet;
-the reply agent is *(planned)*. The split exists so the expensive model runs on a fraction of the
+Both are written, in `app/ai/classifier.py` and `app/ai/agent.py`, but the pipeline does not
+call them yet. The split exists so the expensive model runs on a fraction of the
 volume. `pydantic-ai-slim` is the agent framework, and `pydantic-evals` is in the dev
 group to score the agent's replies offline.
 
@@ -341,22 +345,29 @@ group to score the agent's replies offline.
 
 Models will return typed objects, not free text. `app/ai/schemas.py` defines them, so the
 pipeline can branch on fields and an invalid answer is rejected before anything acts on it.
-`classify()` covers the first step below. The rest, and the link to the pipeline, is
-*(planned)*:
+`classify()` and `write_reply()` cover the two model steps below. `Decision`, the checks
+before it, and the link to the pipeline are *(planned)*:
 
 ```
 email ──► CLASSIFIER_MODEL ──► Classification
                                  ├── needs_human ──► escalate
-                                 └── section ──► db.get_section()
-                                                   │
-                                                   ▼
-                               AGENT_MODEL ──► AgentReply  (+ Issue)
+                                 └── section
+                                        │
+                                        ▼
+                               AGENT_MODEL  ◄──tools──►  db.list_sections()
+                                        │                db.get_section()
+                                        ▼
+                               check_reply()  ──► AgentReply  (+ Issue)
                                                    │
                                                    ▼
                                      checks in code ──► Decision ──► reply / escalate
 ```
 
-The model proposes and code decides. `AgentReply` reports whether it had enough information
+The agent looks facts up itself instead of being handed one section, because a question can
+span two topics, such as a shelving problem that also needs the warranty rules.
+
+The model proposes and code decides. `check_reply()` already rejects empty replies and any
+mention of AI. `AgentReply` reports whether it had enough information
 and whether it promises an action, so code can turn a risky draft into an escalation. Those
 are the model's own claims: a safeguard, not a guarantee.
 
@@ -368,10 +379,11 @@ app/
   config.py       settings from .env
   gmail.py        Gmail client + MIME helpers
   db.py           every Postgres query
-  pipeline.py     per-email handling  ← the agent goes here
+  pipeline.py     per-email handling  ← will call ai/
   poller.py       the loop; entry point of the product
   ai/
     classifier.py   sorts an email thread (not called yet)
+    agent.py        writes the reply using the knowledge base (not called yet)
     schemas.py      shapes of the AI's answers
   main.py         FastAPI app
 scripts/
