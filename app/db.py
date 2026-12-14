@@ -18,10 +18,16 @@ def start_event(gmail_message_id: str) -> dict | None:
             on conflict (gmail_message_id) do update
               set attempts = events.attempts + 1, status = 'processing', error = null
               where events.status = 'failed'
-            returning id, attempts
+            returning id, attempts, result
             """,
             (gmail_message_id,),
         ).fetchone()
+
+
+def save_decision(event_id: int, decision: dict) -> None:
+    """Store the decision before the reply is sent, so a retry knows what was decided."""
+    with connect() as conn:
+        conn.execute("update events set result = %s where id = %s", (Jsonb(decision), event_id))
 
 
 def finish_event(event_id: int, status: str, result: dict) -> None:
@@ -81,3 +87,17 @@ def save_message(
             """,
             (ticket_id, gmail_message_id, direction, from_address, body),
         )
+
+
+def list_sections() -> list[str]:
+    with connect() as conn:
+        rows = conn.execute("select distinct section from knowledge_base order by section").fetchall()
+        return [row["section"] for row in rows]
+
+
+def get_section(section: str) -> list[dict]:
+    with connect() as conn:
+        return conn.execute(
+            "select title, content from knowledge_base where section = %s order by id",
+            (section,),
+        ).fetchall()

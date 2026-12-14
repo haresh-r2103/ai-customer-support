@@ -2,17 +2,21 @@ import logging
 from email.utils import parseaddr
 
 from app import db
-from app.gmail import PROCESSED_LABEL, Gmail, get_body, get_headers
+from app.ai.decide import decide
+from app.ai.schemas import Decision
+from app.gmail import (
+    ESCALATED_LABEL,
+    PROCESSED_LABEL,
+    Gmail,
+    format_thread,
+    get_body,
+    get_headers,
+    has_attachments,
+)
 from app.guards import skip_reason
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
-
-ACKNOWLEDGEMENT = """Hi,
-
-Thanks for your email. We received your message and will get back to you soon.
-
-Harbor & Pine support"""
 
 
 def handle_message(gmail: Gmail, message_id: str) -> None:
@@ -21,7 +25,7 @@ def handle_message(gmail: Gmail, message_id: str) -> None:
         gmail.add_label(message_id, PROCESSED_LABEL)
         return
     try:
-        status, result = process(gmail, message_id, event["attempts"])
+        status, result = process(gmail, message_id, event)
         gmail.add_label(message_id, PROCESSED_LABEL)
         db.finish_event(event["id"], status, result)
         logger.info("%s %s %s", message_id, status, result)
@@ -32,7 +36,7 @@ def handle_message(gmail: Gmail, message_id: str) -> None:
         raise
 
 
-def process(gmail: Gmail, message_id: str, attempts: int) -> tuple[str, dict]:
+def process(gmail: Gmail, message_id: str, event: dict) -> tuple[str, dict]:
     message = gmail.get_message(message_id)
     headers = get_headers(message)
 
@@ -44,14 +48,26 @@ def process(gmail: Gmail, message_id: str, attempts: int) -> tuple[str, dict]:
     ticket_id = db.upsert_ticket(message["threadId"], sender, headers.get("subject", ""))
     db.save_message(ticket_id, message_id, "in", sender, get_body(message))
 
-    # Sending cannot be undone, so a retry must first check whether an earlier attempt
-    # already replied before failing. A first attempt cannot have, so it skips the lookup.
-    existing = gmail.find_reply(message) if attempts > 1 else None
-    if existing is None:
-        sent, body = gmail.send_reply(message, ACKNOWLEDGEMENT), ACKNOWLEDGEMENT
+    # Sending cannot be undone, so a retry first asks Gmail whether a reply already went out.
+    sent = gmail.find_reply(message) if event["attempts"] > 1 else None
+    if sent and not event["result"]:
+        # We save the decision before sending, so without one a colleague wrote this reply.
+        return "skipped", {"reason": "already answered"}
+    if sent:
+        decision = Decision(**event["result"])
     else:
-        sent, body = existing, get_body(existing)
+        thread = gmail.get_thread(message["threadId"])
+        if gmail.is_escalated(thread):
+            # A colleague owns this thread until they remove the needs-human label.
+            return "skipped", {"reason": "thread is escalated"}
+        decision = decide(format_thread(thread, gmail.address), has_attachments(message))
+        db.save_decision(event["id"], decision.model_dump())
+        sent = gmail.send_reply(message, decision.reply)
 
-    db.save_message(ticket_id, sent["id"], "out", gmail.address, body)
-    db.update_ticket(ticket_id, "answered")
-    return "processed", {"action": "acknowledged", "resumed": existing is not None}
+    db.save_message(ticket_id, sent["id"], "out", gmail.address, decision.reply)
+    if decision.action == "escalate":
+        gmail.add_label(message_id, ESCALATED_LABEL)
+        db.update_ticket(ticket_id, "escalated", decision.section, decision.proposed_action)
+    else:
+        db.update_ticket(ticket_id, "answered", decision.section)
+    return "processed", decision.model_dump()
