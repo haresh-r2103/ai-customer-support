@@ -3,10 +3,12 @@ import time
 
 from app.config import settings
 from app.gmail import Gmail
-from app.pipeline import handle_message
+from app.pipeline import AI_SERVICE_DOWN, handle_message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("poller")
+
+MAX_BACKOFF_SECONDS = 15 * 60
 
 
 def poll_once() -> int:
@@ -15,6 +17,9 @@ def poll_once() -> int:
     for message_id in message_ids:
         try:
             handle_message(gmail, message_id)
+        except AI_SERVICE_DOWN:
+            # The rest of the batch would fail the same way. Stop, and let main() wait.
+            raise
         except Exception:
             # One bad email must not stop the loop.
             logger.exception("Failed to process %s", message_id)
@@ -23,14 +28,20 @@ def poll_once() -> int:
 
 def main() -> None:
     logger.info("Polling every %s seconds", settings.poll_interval_seconds)
+    delay = settings.poll_interval_seconds
     while True:
         try:
             count = poll_once()
             if count:
                 logger.info("Handled %s new messages", count)
+            delay = settings.poll_interval_seconds
+        except AI_SERVICE_DOWN as error:
+            # Double the wait each time, so an outage is not hammered with requests.
+            delay = min(delay * 2, MAX_BACKOFF_SECONDS)
+            logger.warning("AI service unavailable (%s). Next poll in %s seconds", error, delay)
         except Exception:
             logger.exception("Poll failed")
-        time.sleep(settings.poll_interval_seconds)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

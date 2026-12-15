@@ -162,6 +162,14 @@ Sets `status = 'failed'` and the error text. Deliberately does **not** set
 `processed_at`, because the message is not finished — `start_event` will pick it up again
 on the next poll.
 
+### `release_event(event_id, error)`
+
+Like `fail_event()`, but also takes one off `attempts`, so the failed try does not count.
+The pipeline calls it when the AI service is down: the email did nothing wrong, and an
+outage must not use up its three tries. Because `start_event()` adds the one back on the
+next poll, `attempts > 1` still means exactly "an earlier try may have sent a reply". A try
+that hits this path never gets as far as sending.
+
 ### `upsert_ticket(gmail_thread_id, customer_email, subject)`
 
 Finds or creates the ticket for a thread and returns its `id`.
@@ -283,7 +291,13 @@ It is split in two on purpose:
 The split means the retry and claim logic is written once and does not have to be
 revisited when `process()` changes.
 
-- `MAX_ATTEMPTS = 3` — how many times one email may be tried before it is abandoned.
+- `MAX_ATTEMPTS = 3` — how many times one email may be tried before it goes to a colleague.
+- `AI_SERVICE_DOWN` — the pydantic-ai errors that mean the AI service, not the email, is the
+  problem: `ModelConnectionError` (no connection, dropped stream, timeout),
+  `ModelRateLimitError` (429), `ModelUnavailableError` (overloaded) and `ModelServerError`
+  (5xx). Waiting fixes all four. Other API errors, such as a 400 for one oversized email, are
+  left out on purpose: they belong to that email, and treating them as an outage would stall
+  the poller on it forever.
 
 ### `handle_message(gmail, message_id)`
 
@@ -292,11 +306,16 @@ db.start_event(message_id)
 ├── None  → already claimed, done, or in flight
 │          add ai-processed, return
 └── row   → try process()
-           ├── ok    → add ai-processed, finish_event(), log
-           └── raise → fail_event()
-                       attempts >= 3 ?  add ai-processed  (give up)
-                       re-raise
+           ├── ok              → add ai-processed, finish_event(), log
+           ├── AI_SERVICE_DOWN → release_event()   (this try does not count)
+           │                     re-raise, the poller backs off
+           └── other error     → fail_event()
+                                 attempts >= 3 ?  add needs-human + ai-processed
+                                 re-raise
 ```
+
+By the time a `ModelConnectionError` arrives, the Anthropic SDK has already retried twice
+with a short backoff. So it means a few seconds of failure in a row, not one dropped packet.
 
 **The claim comes first.** `start_event()` is called before the message is even fetched,
 so the database — not the Gmail label — is what stops an email being handled twice. This
@@ -312,9 +331,11 @@ is caught up and the message stops coming back in `list_new_message_ids()`.
 `raise` lets it reach the poller's own `try/except`, which logs the traceback. Two
 records of the same failure, deliberately: one queryable, one in the log.
 
-**Giving up adds the label.** On the third attempt the message is labelled even though it
-failed, so it leaves the work queue instead of being retried forever. The `events` row
-keeps `status = 'failed'` and the error text, which is the only remaining trace of it.
+**Giving up hands the email to a colleague.** On the third attempt the message gets
+`needs-human` as well as `ai-processed`. It leaves the work queue instead of being retried
+forever, and a colleague sees it in Gmail. Before, it only got `ai-processed`, so the customer
+never heard back and only a `failed` row in `events` showed it. `needs-human` also makes
+`is_escalated()` skip later messages in the thread until a colleague removes the label.
 
 `MAX_ATTEMPTS` works because `start_event()` returns the attempt count *after* incrementing
 it: attempt 1 returns 1, the retry returns 2, the next returns 3, and `3 >= 3` ends it.
@@ -471,9 +492,10 @@ Reads an email thread and decides what it is about and whether a person must han
 `decide()` in `decide.py` calls it first.
 
 `INSTRUCTIONS` is the prompt. It describes each section, lists when to set `needs_human`,
-and says how to write the acknowledgement. A damaged or incomplete product belongs to its
-product section, even when the warranty may apply; `returns-and-warranty` is for questions
-about how those work.
+and says how to write the acknowledgement. A request for a return or refund belongs to
+`returns-and-warranty`, whatever the product, as do questions about how returns, refunds and
+the warranty work. Otherwise a damaged or incomplete product belongs to its product section,
+even when the warranty may apply.
 
 `classifier` is a Pydantic AI `Agent`, built once at import time from
 `settings.classifier_model`. `output_type=Classification` is what makes it return a checked
@@ -709,6 +731,17 @@ questions still go to `returns-and-warranty`, and a split seam goes to `paddle-b
 a handful of runs, and a model can answer differently each time, so it is not proof of
 quality. A larger set of test questions is still needed.
 
+### First golden-set eval
+
+The first run of `evals/run_evals.py` found that "This is the worst shelf I ever bought. I want
+my money back today." went to `shelving`, 5 runs out of 5. The action, escalate, was right. The
+prompt described `returns-and-warranty` as *questions about how* refunds work, and sent product
+complaints to the product section, so a refund *demand* about a shelf landed in `shelving`. The
+ticket's category matters to the colleague who picks it up, and refunds are a
+`returns-and-warranty` matter. So the prompt now sends every return or refund request there,
+whatever the product. After the change it was right 5 out of 5, and two classifier-only runs
+over all 18 golden emails had every section right.
+
 ### Known gaps
 
 - **An error in `classify()` is not caught.** There is no acknowledgement to send at that
@@ -722,8 +755,9 @@ The long-running loop that watches the inbox. It is a separate process from the 
 
 `logging.basicConfig(...)` is called here, at the entry point, so every module's `logger` prints with a timestamp and level. Library code never configures logging itself.
 
-- `poll_once()` — builds a `Gmail` client, lists new message ids, and calls `handle_message` for each. Each call is wrapped in `try/except`: one bad email is logged with its traceback and the rest still run. Returns how many ids were found.
-- `main()` — logs the interval once, then loops forever: `poll_once()`, log a line only when something was handled, `time.sleep(settings.poll_interval_seconds)`. A failure of the whole poll (for example Gmail being unreachable) is caught too, so the loop survives it and retries after the sleep.
+- `poll_once()` — builds a `Gmail` client, lists new message ids, and calls `handle_message` for each. Each call is wrapped in `try/except`: one bad email is logged with its traceback and the rest still run. The exception is `AI_SERVICE_DOWN`: it is re-raised and the batch stops, because every remaining email would fail the same way. Returns how many ids were found.
+- `main()` — logs the interval once, then loops forever: `poll_once()`, log a line only when something was handled, then sleep. A failure of the whole poll (for example Gmail being unreachable) is caught too, so the loop survives it and retries after the sleep.
+- `MAX_BACKOFF_SECONDS = 15 * 60` — while the AI service is down, `main()` doubles its wait after each failed poll, up to this cap: with a 30-second interval that is 60, 120, 240, 480, then 900 seconds. One successful poll resets it. The emails stay unlabelled meanwhile, so nothing is lost; they are handled once the service is back.
 
 `if __name__ == "__main__": main()` makes it runnable as `uv run python -m app.poller`.
 

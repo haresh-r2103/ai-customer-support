@@ -65,7 +65,9 @@ and a slow LLM call never blocks an HTTP request.
          │       + needs-human label               │
          │ 11. add ai-processed                    │
          │ 12. finish_event()                      │
-         │     on error: fail_event(), 3 tries     │
+         │     AI down: release_event(), back off  │
+         │     other error: fail_event(), 3 tries, │
+         │       then needs-human                  │
          └─────────────────────────────────────────┘
                                │
                                ▼
@@ -387,7 +389,17 @@ maintain and make a wrong classification more costly. Worth revisiting if there 
 products, or if tests show the agent mixing them up.
 
 **Two kinds of AI failure.** An invalid answer is escalated, because a colleague can help right
-away. An API or network error is raised, so the pipeline's normal retry handles it.
+away. An API or network error is raised, and the pipeline sorts it:
+
+- **The AI service is down** (`AI_SERVICE_DOWN` in `pipeline.py`: connection error or timeout,
+  rate limit, overloaded, 5xx). The email is not at fault, so the try does not count against its
+  three, the poller stops the batch, and it waits longer after each failed poll, up to 15
+  minutes. The emails stay in the queue and are handled when the service is back.
+- **Any other error** counts as one of the email's three tries. After the third, the email gets
+  `needs-human`, so a failure is never silent.
+
+Evals run one case at a time: `decide()` uses `run_sync`, and cases in parallel threads would
+share one HTTP client across several event loops, which causes connection errors.
 
 ## Directory map
 

@@ -46,6 +46,15 @@ def fail_event(event_id: int, error: str) -> None:
         )
 
 
+def release_event(event_id: int, error: str) -> None:
+    """Mark an attempt failed without counting it: the AI service was down, not the email at fault."""
+    with connect() as conn:
+        conn.execute(
+            "update events set status = 'failed', error = %s, attempts = attempts - 1 where id = %s",
+            (error, event_id),
+        )
+
+
 def upsert_ticket(gmail_thread_id: str, customer_email: str, subject: str) -> int:
     with connect() as conn:
         row = conn.execute(
