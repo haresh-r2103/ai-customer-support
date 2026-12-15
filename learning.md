@@ -471,9 +471,10 @@ Reads an email thread and decides what it is about and whether a person must han
 `decide()` in `decide.py` calls it first.
 
 `INSTRUCTIONS` is the prompt. It describes each section, lists when to set `needs_human`,
-and says how to write the acknowledgement. A damaged or incomplete product belongs to its
-product section, even when the warranty may apply; `returns-and-warranty` is for questions
-about how those work.
+and says how to write the acknowledgement. A request for a return or refund belongs to
+`returns-and-warranty`, whatever the product, as do questions about how returns, refunds and
+the warranty work. Otherwise a damaged or incomplete product belongs to its product section,
+even when the warranty may apply.
 
 `classifier` is a Pydantic AI `Agent`, built once at import time from
 `settings.classifier_model`. `output_type=Classification` is what makes it return a checked
@@ -708,6 +709,17 @@ The same question now gives the right section and the full action. Two warranty 
 questions still go to `returns-and-warranty`, and a split seam goes to `paddle-boards`. This is
 a handful of runs, and a model can answer differently each time, so it is not proof of
 quality. A larger set of test questions is still needed.
+
+### First golden-set eval
+
+The first run of `evals/run_evals.py` found that "This is the worst shelf I ever bought. I want
+my money back today." went to `shelving`, 5 runs out of 5. The action, escalate, was right. The
+prompt described `returns-and-warranty` as *questions about how* refunds work, and sent product
+complaints to the product section, so a refund *demand* about a shelf landed in `shelving`. The
+ticket's category matters to the colleague who picks it up, and refunds are a
+`returns-and-warranty` matter. So the prompt now sends every return or refund request there,
+whatever the product. After the change it was right 5 out of 5, and two classifier-only runs
+over all 18 golden emails had every section right.
 
 ### Known gaps
 
