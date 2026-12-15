@@ -1,6 +1,13 @@
 import logging
 from email.utils import parseaddr
 
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelUnavailableError,
+)
+
 from app import db
 from app.ai.decide import decide
 from app.ai.schemas import Decision
@@ -18,6 +25,10 @@ from app.guards import skip_reason
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 
+# The AI service is unreachable, overloaded or failing. Waiting fixes these, and every other
+# email would fail the same way, so they are not the email's fault.
+AI_SERVICE_DOWN = (ModelConnectionError, ModelRateLimitError, ModelUnavailableError, ModelServerError)
+
 
 def handle_message(gmail: Gmail, message_id: str) -> None:
     event = db.start_event(message_id)
@@ -29,9 +40,16 @@ def handle_message(gmail: Gmail, message_id: str) -> None:
         gmail.add_label(message_id, PROCESSED_LABEL)
         db.finish_event(event["id"], status, result)
         logger.info("%s %s %s", message_id, status, result)
+    except AI_SERVICE_DOWN as error:
+        # The message stays unlabelled, so the next poll picks it up again once the service is back.
+        db.release_event(event["id"], str(error))
+        raise
     except Exception as error:
         db.fail_event(event["id"], str(error))
         if event["attempts"] >= MAX_ATTEMPTS:
+            # Never drop an email silently: hand it to a colleague.
+            logger.error("Giving up on %s after %s attempts, escalating", message_id, event["attempts"])
+            gmail.add_label(message_id, ESCALATED_LABEL)
             gmail.add_label(message_id, PROCESSED_LABEL)
         raise
 
