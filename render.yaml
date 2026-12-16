@@ -1,0 +1,31 @@
+# Render Blueprint: one free web service that serves the dashboard and runs the poller.
+# Secrets marked sync: false are asked for once, when the Blueprint is created.
+services:
+  - type: web
+    name: ai-customer-support
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: RUN_POLLER
+        value: "true"
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: PYDANTIC_AI_NO_BANNER
+        value: "1"
+      - key: DASHBOARD_USERNAME
+        value: admin
+      - key: DASHBOARD_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false

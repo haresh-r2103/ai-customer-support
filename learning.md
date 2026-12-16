@@ -10,7 +10,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 
 Project metadata and dependencies.
 
-- `fastapi` — HTTP app. Today it only serves `/health`.
+- `fastapi` — HTTP app. Serves `/health`, the dashboard API under `/api`, and the built dashboard.
 - `google-api-python-client` and `google-auth` — talk to Gmail.
 - `psycopg` — Postgres driver. Used by `app/db.py`.
 - `pydantic-ai-slim` — agent framework. Used by `classifier.py` and `agent.py` in `app/ai/`.
@@ -30,17 +30,72 @@ Loads configuration once and exposes it as `settings`.
 | `classifier_model` | `anthropic:claude-haiku-5-5` | Cheap model for sorting mail. Used by `app/ai/classifier.py` |
 | `agent_model` | `anthropic:claude-sonnet-5-5` | Model that drafts replies. Used by `app/ai/agent.py` |
 | `poll_interval_seconds` | `60` | How often to check the inbox. Used by `app/poller.py` |
-| `dashboard_username` | `admin` | Dashboard login (not wired up yet) |
-| `dashboard_password` | empty | Dashboard login |
+| `run_poller` | `false` | Start the poller as a thread inside the web app. `true` on Render, where only one process runs. Leave it off locally, where the poller runs on its own, or two pollers share the inbox |
+| `dashboard_username` | `admin` | Dashboard login. Used by `require_login()` in `app/main.py` |
+| `dashboard_password` | empty | Dashboard login. While it is empty, every login is refused |
 
 `settings = Settings()` builds that object at import time. Missing required env vars fail immediately.
 
 ## `app/main.py`
 
-The FastAPI app.
+The FastAPI app: a health check, the dashboard API, and the built dashboard itself.
 
 - `app` — the application object, titled "AI customer support".
-- `health()` — `GET /health` returns `{"status": "ok"}`. Used to check that the server is up.
+- `health()` — `GET /health` returns `{"status": "ok"}`. No login, so a host can check that
+  the server is up.
+
+### Login: `require_login()`
+
+Every route under `/api` depends on it, through `APIRouter(..., dependencies=[...])`.
+`HTTPBasic(auto_error=False)` reads the `Authorization: Basic ...` header but does not answer
+a missing one with its own 401. The `WWW-Authenticate` header that would make the browser show
+its login pop-up is never sent, so the React login form is the only way in.
+
+The check refuses everything while `DASHBOARD_PASSWORD` is empty, so a server with no password
+set is closed, not open. `secrets.compare_digest` compares in constant time, so the response
+time does not reveal how much of a guess was right.
+
+### The routes
+
+| Route | Does |
+|---|---|
+| `GET /api/login` | Returns `{"ok": true}`. The login form calls it to test the credentials |
+| `GET /api/events` | The newest 100 events |
+| `GET /api/tickets` | The 100 most recently updated tickets |
+| `GET /api/tickets/{id}/messages` | Every message of one ticket, oldest first |
+| `GET /api/knowledge-base` | Every knowledge base entry, by section |
+| `PUT /api/knowledge-base/{id}` | Saves a new title and content; 404 for an unknown id |
+| `POST /api/poll` | Runs `poll_once()` now and returns how many messages it found |
+
+`POST /api/poll` runs the same code as the poller, so the claim in `db.start_event()` stops
+both handling one email. It is a normal `def` route, so FastAPI runs it in a worker thread and
+the server keeps answering other requests meanwhile. When the AI service is down, `poll_once()`
+raises one of `AI_SERVICE_DOWN`, and the route answers **503** with the reason instead of a bare
+500. The emails stay in the queue. Two polls at the same moment would run on two event loops
+that share one HTTP client to Anthropic, the problem described under evals. So the route takes
+`POLL_LOCK` from `poller.py` without waiting: when the poller thread or another click already
+holds it, the answer is **409** "A poll is already running". The dashboard also disables its
+button while a poll runs.
+
+### Running the poller inside the web app
+
+`lifespan()` runs when the server starts. With `RUN_POLLER=true` it starts `run_forever()` from
+`poller.py` in a daemon thread, so one process both serves the dashboard and answers email.
+That is for Render, whose free plan runs one web service and no background workers. A daemon
+thread stops with the server, possibly mid-email; the stale-claim takeover in
+`db.start_event()` picks that email up again. Uvicorn must run one worker: two would mean two
+pollers.
+
+A saved knowledge base entry is used from the next email on, because the agent reads the table
+on every call. See `scripts/seed_knowledge.py` for how dashboard edits and the Markdown files
+interact.
+
+### Serving the dashboard
+
+`app.mount("/", StaticFiles(directory=dashboard/dist, html=True))` serves the built React app.
+It is mounted last, so `/health` and `/api/...` match first. `html=True` answers `/` with
+`index.html`. The mount only happens when `dashboard/dist` exists, so the API still starts
+before the dashboard has been built.
 
 ## `app/__init__.py`
 
@@ -119,18 +174,27 @@ Claims a message, and the most interesting query in the file. Returns the
 ```sql
 insert into events (gmail_message_id) values (%s)
 on conflict (gmail_message_id) do update
-  set attempts = events.attempts + 1, status = 'processing', error = null
+  set attempts = events.attempts + 1, status = 'processing', error = null,
+      claimed_at = now()
   where events.status = 'failed'
+     or (events.status = 'processing' and events.claimed_at < now() - %s::interval)
 returning id, attempts, result
 ```
 
-Three cases fall out of it:
+These cases fall out of it:
 
 | State of the message | What happens | Returns |
 |---|---|---|
 | Never seen | the `insert` succeeds | `{id, attempts: 1}` |
 | Seen, `status = 'failed'` | the `do update` runs: attempts +1, back to `processing`, error cleared | `{id, attempts: n+1}` |
-| Seen, `processing` / `processed` / `skipped` | the `where` blocks the update, so no row changes | `None` |
+| Seen, `processing`, claimed more than `STALE_CLAIM` ago | taken over the same way: the process that claimed it stopped mid-email | `{id, attempts: n+1}` |
+| Seen, `processing` and recent, `processed` or `skipped` | the `where` blocks the update, so no row changes | `None` |
+
+`STALE_CLAIM = "10 minutes"`. One email takes well under a minute, even with the Anthropic
+SDK's own retries, so a claim that old belongs to a process that died, for example a container
+Render restarted. Taking it over counts as an attempt, and `attempts > 1` makes `process()`
+ask Gmail whether the dead attempt already sent a reply, so the takeover never replies twice.
+`claimed_at` was added by the second migration.
 
 The trick is the `where` on the `do update`. `returning` only yields rows that were
 actually inserted or updated, so a blocked update produces no row and `fetchone()` gives
@@ -169,6 +233,11 @@ The pipeline calls it when the AI service is down: the email did nothing wrong, 
 outage must not use up its three tries. Because `start_event()` adds the one back on the
 next poll, `attempts > 1` still means exactly "an earlier try may have sent a reply". A try
 that hits this path never gets as far as sending.
+
+### `is_in_flight(gmail_message_id)`
+
+True while the message's event is `processing`. `handle_message()` calls it when
+`start_event()` returns `None`, to tell "someone is working on it" apart from "it is finished".
 
 ### `upsert_ticket(gmail_thread_id, customer_email, subject)`
 
@@ -211,6 +280,17 @@ returns an empty list, not an error.
 check the list of topics, then load only the one it needs. For a question about a leaking
 board it reads `paddle-boards` and skips `shelving`. Each model call stays smaller and
 cheaper, and the model sees fewer irrelevant facts.
+
+### Dashboard reads: `list_events()`, `list_tickets()`, `list_messages(ticket_id)`, `list_knowledge_base()`
+
+Plain `select *` queries for the dashboard. Events are newest first by `id`, tickets by
+`updated_at`, both capped at 100 rows. Messages come oldest first, so a thread reads top to
+bottom. Knowledge base entries are ordered by section, then `id`.
+
+### `update_knowledge_base_entry(entry_id, title, content)`
+
+Saves an edit from the dashboard and sets `updated_at = now()`. `returning *` gives back the
+saved row, or nothing when the id does not exist, which the route turns into a 404.
 
 ### Known gaps
 
@@ -303,8 +383,8 @@ revisited when `process()` changes.
 
 ```
 db.start_event(message_id)
-├── None  → already claimed, done, or in flight
-│          add ai-processed, return
+├── None  → in flight?  yes → return, unlabelled
+│                       no  → done: add ai-processed, return
 └── row   → try process()
            ├── ok              → add ai-processed, finish_event(), log
            ├── AI_SERVICE_DOWN → release_event()   (this try does not count)
@@ -322,10 +402,13 @@ so the database — not the Gmail label — is what stops an email being handled
 is the inversion described in [ARCHITECTURE.md](ARCHITECTURE.md): the label is now a
 convenience for whoever reads the mailbox, not the safety mechanism.
 
-**The `None` branch labels and returns.** `start_event()` returns `None` when the message
-is already `processing`, `processed` or `skipped`. Labelling it here reconciles the two
-systems: the database already considers the message handled, so the missing Gmail label
-is caught up and the message stops coming back in `list_new_message_ids()`.
+**The `None` branch labels only finished messages.** `start_event()` returns `None` when the
+message is `processed` or `skipped`, or `processing` with a recent claim. A finished message is
+labelled here, which reconciles the two systems: the database already considers it handled, so
+the missing Gmail label is caught up and the message stops coming back in
+`list_new_message_ids()`. A message still in flight is left unlabelled. If the attempt handling
+it dies, the message keeps coming back, and once its claim is older than `STALE_CLAIM` the next
+poll takes it over. Labelling it here would have dropped it for good.
 
 **On failure the exception is re-raised.** `fail_event()` records it in Postgres, then the
 `raise` lets it reach the poller's own `try/except`, which logs the traceback. Two
@@ -405,14 +488,8 @@ The AI has no memory between emails. What it knows is the text it is given each 
 
 ### Rough edges
 
-- **A stuck message is silently dropped.** If a process dies mid-handling, the row stays
-  at `status = 'processing'` and `start_event()` returns `None` forever. The `None` branch
-  then labels the message, so it also leaves the inbox queue. The email is neither
-  answered nor visible anywhere except as a stale row. The fix belongs in `db.py`: a lease
-  timeout that lets `processing` rows older than a few minutes be re-claimed.
-- **Nothing surfaces an abandoned message.** After three failures the mail is labelled and
-  forgotten; only a query against `events` would find it. The `needs-human` label exists
-  and would be the honest thing to apply instead.
+- **A message whose process died waits up to 10 minutes.** Fixed from being dropped: the
+  claim goes stale after `STALE_CLAIM` and the next poll takes it over. Until then it waits.
 - **Nothing alerts a colleague to a new message in their thread.** It is labelled
   `ai-processed` and saved, but they only see it by looking at the inbox.
 - **A ticket answered by hand stays `open`.** The `skipped` result does not update it.
@@ -751,13 +828,14 @@ over all 18 golden emails had every section right.
 
 ## `app/poller.py`
 
-The long-running loop that watches the inbox. It is a separate process from the FastAPI app in `app/main.py`; the two share only the `app.config` settings and the mailbox.
+The long-running loop that watches the inbox. Locally it is a separate process from the FastAPI app in `app/main.py`. On Render it runs as a thread inside that app (`RUN_POLLER=true`).
 
 `logging.basicConfig(...)` is called here, at the entry point, so every module's `logger` prints with a timestamp and level. Library code never configures logging itself.
 
 - `poll_once()` — builds a `Gmail` client, lists new message ids, and calls `handle_message` for each. Each call is wrapped in `try/except`: one bad email is logged with its traceback and the rest still run. The exception is `AI_SERVICE_DOWN`: it is re-raised and the batch stops, because every remaining email would fail the same way. Returns how many ids were found.
-- `main()` — logs the interval once, then loops forever: `poll_once()`, log a line only when something was handled, then sleep. A failure of the whole poll (for example Gmail being unreachable) is caught too, so the loop survives it and retries after the sleep.
-- `MAX_BACKOFF_SECONDS = 15 * 60` — while the AI service is down, `main()` doubles its wait after each failed poll, up to this cap: with a 30-second interval that is 60, 120, 240, 480, then 900 seconds. One successful poll resets it. The emails stay unlabelled meanwhile, so nothing is lost; they are handled once the service is back.
+- `run_forever()` — logs the interval once, then loops forever: `poll_once()` under `POLL_LOCK`, log a line only when something was handled, then sleep. A failure of the whole poll (for example Gmail being unreachable) is caught too, so the loop survives it and retries after the sleep. `main()` calls it when the poller runs on its own; `app/main.py` runs it in a thread when `RUN_POLLER=true`.
+- `POLL_LOCK` — a `threading.Lock` that allows one poll at a time in a process: this loop, or the dashboard's "Check inbox now". Two at once would share one HTTP client to the AI service across two event loops. It does not cover a second process; the database claim does that.
+- `MAX_BACKOFF_SECONDS = 15 * 60` — while the AI service is down, `run_forever()` doubles its wait after each failed poll, up to this cap: with a 30-second interval that is 60, 120, 240, 480, then 900 seconds. One successful poll resets it. The emails stay unlabelled meanwhile, so nothing is lost; they are handled once the service is back.
 
 `if __name__ == "__main__": main()` makes it runnable as `uv run python -m app.poller`.
 
@@ -852,6 +930,13 @@ That is intentional for now: the Python app connects straight to Postgres over
 unaffected. A dashboard that talks to the Supabase Data API instead will need explicit
 policies before it can see a single row.
 
+## `supabase/migrations/20261216120000_add_events_claimed_at.sql`
+
+Adds `events.claimed_at`, when the current attempt claimed the event. `not null default now()`
+fills it for existing rows. `add column if not exists` makes it harmless to run twice.
+`db.start_event()` sets it on every claim and takes over a `processing` event whose claim is
+older than `STALE_CLAIM`.
+
 ## `knowledge_base/*.md`
 
 **Why it exists:** to give real answers, the agent needs the actual policies, or it would
@@ -892,6 +977,12 @@ again: an existing entry gets the new content and a new `updated_at`.
 **It never deletes.** Renaming or removing a heading or file leaves the old row behind,
 and `get_section()` keeps returning it until it is deleted by hand.
 
+**The dashboard and the files can disagree.** An edit saved in the dashboard changes only the
+database. Running this script afterwards overwrites that edit with the file's text, for every
+entry whose heading still matches. An entry renamed in the dashboard no longer matches, so the
+script adds the old heading back as a second entry. Pick one place to edit, or copy dashboard
+edits back into the files before seeding.
+
 ## `scripts/gmail_check.py`
 
 Manual smoke test for the Gmail client. Run it by hand; the app does not import it.
@@ -910,6 +1001,65 @@ One-off script, not part of the running app. It opens a local browser login usin
 
 Template of required environment variables. Copy it to `.env` and fill in real values. `.env` holds secrets and is not documented here.
 
+## `dashboard/`
+
+The admin dashboard: a Vite, React and TypeScript app with Tailwind and shadcn/ui, created with
+`npx shadcn@latest init -t vite`. FastAPI serves its build, so production needs no Node and no
+second server.
+
+- `vite.config.ts` — the `server.proxy` block sends `/api` calls to FastAPI on
+  `127.0.0.1:8000` during development. It says `127.0.0.1`, not `localhost`: newer Node versions
+  can resolve `localhost` to the IPv6 address `::1`, where FastAPI is not listening.
+- `src/lib/api.ts` — `api(path)` calls `/api{path}` with the saved login as a Basic
+  `Authorization` header. The login is kept in `sessionStorage`, so closing the tab logs out. A
+  401 clears it.
+- `src/lib/types.ts` — TypeScript shapes of the rows the API returns, and `formatDate()`.
+- `src/components/status-badge.tsx` — solid black for `escalated` and `failed`, outlined for
+  everything else, so what needs attention stands out.
+- `src/components/ui/` — shadcn components, copied into the repo by
+  `npx shadcn@latest add button card input label table tabs textarea badge`.
+- `src/pages/login.tsx` — saves the credentials, then calls `GET /api/login`. A failure clears
+  them and shows "Wrong username or password".
+- `src/pages/events.tsx` — the events table and a "Check inbox now" button that calls
+  `POST /api/poll`. Errors, such as the 503 when the AI service is down, are shown next to the
+  button, and the table reloads either way.
+- `src/pages/tickets.tsx` — tickets on the left. Clicking one loads its messages on the right:
+  replies filled in black on the right, customer emails outlined on the left, with the proposed
+  action on top.
+- `src/pages/knowledge-base.tsx` — entries grouped by section. Select one, edit the title and
+  text, and save.
+- `src/App.tsx` — the login form until logged in, then three tabs. There is no router, so every
+  page is `index.html`, which keeps FastAPI's static file serving simple.
+
+`npm run build` type-checks (`tsc -b`) and writes `dashboard/dist/`, which FastAPI serves.
+
+## `Dockerfile`
+
+Two stages. The first builds the dashboard with Node 22 (`npm ci`, `npm run build`). The second
+is `python:3.13-slim` with `uv`: `uv sync --locked --no-dev --no-install-project` installs the
+locked production dependencies only, then `app/` and the built `dashboard/dist` are copied in.
+The final image has no Node and no dev tools.
+
+`CMD` runs `uvicorn` through `sh -c` so `${PORT:-8080}` is expanded: Render sets `PORT`, and
+anywhere else the app listens on 8080. `exec` makes uvicorn the main process, so it receives the
+stop signal directly. There is one uvicorn worker on purpose: with `RUN_POLLER=true`, each
+worker would start its own poller.
+
+The image holds no secrets. They come from the host's environment variables.
+
+## `.dockerignore`
+
+Keeps out of the build: secrets (`.env`, `credentials.json`), `.git`, the local `.venv`,
+`dashboard/node_modules` and `dashboard/dist` (the image builds its own), and folders the
+running app does not use (`evals`, `knowledge_base`, `scripts`, `supabase`).
+
+## `render.yaml`
+
+A Render Blueprint: one free Docker web service in Singapore with `/health` as its health
+check, redeployed on every push. It sets `RUN_POLLER=true`, `POLL_INTERVAL_SECONDS=60` and
+`DASHBOARD_USERNAME=admin`. Secrets are `sync: false`, so Render asks for them once when the
+Blueprint is created and they never sit in the repo.
+
 ## `.gitignore`
 
-Keeps generated Python files, the virtualenv, `credentials.json`, and a future dashboard build out of git.
+Keeps generated Python files, the virtualenv, `credentials.json`, `node_modules/` and the dashboard build (`dashboard/dist/`) out of git.
