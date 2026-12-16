@@ -1,0 +1,20 @@
+# Secrets never go into the image. On the host they are environment variables.
+.env
+.env.*
+credentials.json
+
+.git
+.venv
+__pycache__
+*.py[oc]
+dashboard/node_modules
+dashboard/dist
+
+# Not needed at runtime: the knowledge base is read from the database.
+evals
+knowledge_base
+scripts
+supabase
+*.code-workspace
+.vscode
+.cursor

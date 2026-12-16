@@ -5,7 +5,8 @@ piece of code does, see [learning.md](learning.md).
 
 Status: the whole email flow is connected. Each eligible email is classified, then answered by
 the AI or handed to a colleague. It has been tested offline with scripted AI answers, and
-with a few real AI calls that sent no email. The dashboard does not exist. Planned parts are marked *(planned)* throughout.
+with a few real AI calls that sent no email. A small admin dashboard shows events and tickets and edits the knowledge base.
+Planned parts are marked *(planned)* throughout.
 
 ## The idea in one paragraph
 
@@ -13,20 +14,24 @@ A support mailbox is polled on a loop. Each new email is pulled from Gmail, chec
 against a set of guards that decide whether a robot may answer it at all, and then —
 classified and either answered by an LLM in the same Gmail thread or labelled for a human.
 Every email keeps a label in Gmail so it is never handled twice, and the outcome is recorded
-in Postgres so a dashboard *(planned)* can show what the agent did.
+in Postgres so a dashboard can show what the agent did.
 
 ## Processes
 
-Two processes run side by side. They share settings and the mailbox, and nothing else.
+Locally, two processes run side by side. They share settings and the mailbox, and nothing else.
+On Render they are one: see [Deployment](#deployment).
 
 | Process | Entry point | Job |
 |---|---|---|
 | Poller | `python -m app.poller` | Watches the inbox and processes mail. This is the product. |
-| Web API | `uvicorn app.main:app` | Serves `/health` today; the dashboard API *(planned)*. |
+| Web API | `uvicorn app.main:app` | Serves `/health`, the dashboard API under `/api`, and the built dashboard. |
 
 The poller is not started by the web app, and the web app is not needed for mail to be
-answered. Keeping them apart means a crashed or restarted web server never drops email,
-and a slow LLM call never blocks an HTTP request.
+answered. Keeping them apart means a crashed or restarted web server never drops email.
+The one overlap is `POST /api/poll`, the dashboard's "Check inbox now" button: it runs the
+poller's `poll_once()` inside the web process. The claim in `db.start_event()` keeps the two
+from handling the same email, and FastAPI runs the route in a worker thread, so other requests
+are still answered while it waits on the AI.
 
 ## Flow of one email
 
@@ -79,8 +84,10 @@ and a slow LLM call never blocks an HTTP request.
                               ▼
          ┌─────────────────────────────────────────┐
          │  app/main.py  FastAPI                   │
-         │   GET /health          ← implemented    │
-         │   dashboard API           (planned)     │
+         │   GET /health          (no login)       │
+         │   /api/...  dashboard API, Basic login  │
+         │     POST /api/poll → poll_once()        │
+         │   /  built React dashboard              │
          └─────────────────────────────────────────┘
 ```
 
@@ -401,6 +408,39 @@ away. An API or network error is raised, and the pipeline sorts it:
 Evals run one case at a time: `decide()` uses `run_sync`, and cases in parallel threads would
 share one HTTP client across several event loops, which causes connection errors.
 
+## Deployment
+
+Render's free plan, with Supabase as it is.
+
+```
+cron-job.org ── GET /health every 10 min ──┐   keeps the free service awake
+                                           ▼
+browser ── HTTPS ──►  Render web service (Docker, free, 1 process)
+                       uvicorn app.main:app
+                         /health, /api/... , dashboard
+                         thread: poller.run_forever()   (RUN_POLLER=true)
+                                           │
+                                           ▼
+                       Supabase Postgres, via the session pooler (IPv4)
+```
+
+- **One process.** The free plan has web services only, no background workers, so the poller
+  runs as a thread of the web app. `POLL_LOCK` keeps it and the dashboard's "Check inbox now"
+  from polling at once.
+- **Staying awake.** A free web service sleeps after 15 minutes without requests, and a
+  sleeping service polls nothing. An outside ping to `/health` every 10 minutes prevents that.
+  It uses about 744 of the 750 free hours a month, so this must be the only free web service
+  in the Render workspace.
+- **Restarts are safe.** Render restarts the container on every deploy and at other times. An
+  email being handled at that moment keeps its `processing` claim; after 10 minutes
+  (`db.STALE_CLAIM`) a poll takes it over and checks Gmail first, so it is neither lost nor
+  answered twice.
+- **Database.** Supabase's direct connection is IPv6 only and Render is IPv4, so
+  `DATABASE_URL` is the session pooler string (user `postgres.<ref>`, port 5432).
+- **Secrets** are Render environment variables, never in the image or the repo.
+- **The dashboard is public.** Anyone with the URL reaches the login form, so
+  `DASHBOARD_PASSWORD` must be long and random.
+
 ## Directory map
 
 ```
@@ -417,7 +457,9 @@ app/
     agent.py        writes the reply using the knowledge base
     rules.py        next step for a product problem, in plain Python
     schemas.py      shapes of the AI's answers
-  main.py         FastAPI app
+  main.py         FastAPI app: health check, dashboard API, serves the dashboard,
+                  and runs the poller in a thread when RUN_POLLER=true
+dashboard/        React + shadcn/ui admin dashboard; FastAPI serves its build (dist/)
 scripts/
   get_refresh_token.py   one-off OAuth consent flow
   gmail_check.py         manual smoke test against the real mailbox
@@ -426,6 +468,8 @@ knowledge_base/   support content, one Markdown file per section
 supabase/
   config.jsonc           local Supabase CLI configuration
   migrations/            schema, applied in filename order
+Dockerfile        builds the dashboard, then the Python image
+render.yaml       Render Blueprint: one free web service
 learning.md       file-by-file explanation of the code
 ARCHITECTURE.md   this file
 .env              secrets (git-ignored)

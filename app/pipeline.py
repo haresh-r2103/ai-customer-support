@@ -33,6 +33,10 @@ AI_SERVICE_DOWN = (ModelConnectionError, ModelRateLimitError, ModelUnavailableEr
 def handle_message(gmail: Gmail, message_id: str) -> None:
     event = db.start_event(message_id)
     if event is None:
+        # Another attempt is handling it. Leave it unlabelled: if that attempt dies, the next
+        # poll after STALE_CLAIM takes the message over.
+        if db.is_in_flight(message_id):
+            return
         gmail.add_label(message_id, PROCESSED_LABEL)
         return
     try:
